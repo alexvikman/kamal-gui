@@ -57,6 +57,11 @@ pub struct Session {
     terminal: Option<Terminal>,
     /// Selected output: where the drag started and where it is now.
     selection: Option<(Pos, Pos)>,
+    /// Scrolled back down to the newest output: follow it again next frame
+    /// (see `back_at_bottom`).
+    pin: bool,
+    /// The largest scroll offset last frame: the bottom of the output then.
+    bottom: f32,
 }
 
 /// A place in the output: a line (counted from the very first one, so it
@@ -127,6 +132,8 @@ impl Session {
             replay: false,
             terminal: None,
             selection: None,
+            pin: false,
+            bottom: 0.0,
         }
     }
 
@@ -536,158 +543,178 @@ impl Console {
         // Only the lines inside the viewport are laid out and drawn; the rest
         // are just numbers in `Rows`. While something is selected the view
         // stops following new output, so the selection stays put.
-        ScrollArea::vertical()
+        let mut area = ScrollArea::vertical()
             .id_salt(("console-output", &s.key))
             .auto_shrink(false)
-            .stick_to_bottom(selection.is_none())
-            .show_viewport(ui, |ui, viewport| {
-                let width = ui.available_width().max(char_width * 20.0);
-                let cols = ((width / char_width).floor() as usize).max(1);
-                s.update_rows(&filter, cols, row_height);
-                let s = &*s;
-                let rows = s.rows.as_ref().unwrap();
-                let total = *rows.tops.last().unwrap();
-                ui.set_height(total);
-                let origin = ui.max_rect().min;
-                // A line's galley, and where each of its characters ended up in it.
-                let galley_of = |r: usize| {
-                    let (stream, line) = &s.lines[rows.lines[r] as usize];
-                    let (job, at) = wrap(ansi::layout(line, line_color(*stream, line), font.clone()), cols);
-                    (ui.fonts_mut(|f| f.layout_job(job)), at)
+            .stick_to_bottom(selection.is_none());
+        if s.pin && selection.is_none() {
+            // Last frame's bottom: once no new lines come in during a frame,
+            // that is exactly the bottom and egui sticks to it again.
+            area = area.vertical_scroll_offset(s.bottom);
+        }
+        let out = area.show_viewport(ui, |ui, viewport| {
+            let width = ui.available_width().max(char_width * 20.0);
+            let cols = ((width / char_width).floor() as usize).max(1);
+            s.update_rows(&filter, cols, row_height);
+            let s = &*s;
+            let rows = s.rows.as_ref().unwrap();
+            let total = *rows.tops.last().unwrap();
+            ui.set_height(total);
+            let origin = ui.max_rect().min;
+            // A line's galley, and where each of its characters ended up in it.
+            let galley_of = |r: usize| {
+                let (stream, line) = &s.lines[rows.lines[r] as usize];
+                let (job, at) = wrap(ansi::layout(line, line_color(*stream, line), font.clone()), cols);
+                (ui.fonts_mut(|f| f.layout_job(job)), at)
+            };
+            // Pointer position → place in the output.
+            let hit = |pos: egui::Pos2| -> Option<Pos> {
+                if rows.lines.is_empty() {
+                    return None;
+                }
+                let y = (pos.y - origin.y).clamp(0.0, (total - 1.0).max(0.0));
+                let r = rows.tops.partition_point(|&t| t <= y).saturating_sub(1).min(rows.lines.len() - 1);
+                let (galley, at) = galley_of(r);
+                let local = pos - (origin + egui::vec2(0.0, rows.tops[r]));
+                let col = if pos.y - origin.y >= total {
+                    at.len() - 1
+                } else {
+                    let g = galley.cursor_from_pos(local).index.0;
+                    at.partition_point(|&a| a < g)
                 };
-                // Pointer position → place in the output.
-                let hit = |pos: egui::Pos2| -> Option<Pos> {
-                    if rows.lines.is_empty() {
-                        return None;
-                    }
-                    let y = (pos.y - origin.y).clamp(0.0, (total - 1.0).max(0.0));
-                    let r = rows.tops.partition_point(|&t| t <= y).saturating_sub(1).min(rows.lines.len() - 1);
-                    let (galley, at) = galley_of(r);
-                    let local = pos - (origin + egui::vec2(0.0, rows.tops[r]));
-                    let col = if pos.y - origin.y >= total {
-                        at.len() - 1
-                    } else {
-                        let g = galley.cursor_from_pos(local).index.0;
-                        at.partition_point(|&a| a < g)
-                    };
-                    Some(Pos { line: s.dropped + rows.lines[r] as u64, col })
-                };
+                Some(Pos { line: s.dropped + rows.lines[r] as u64, col })
+            };
 
-                let visible = egui::Rect::from_min_size(origin + viewport.min.to_vec2(), viewport.size());
-                let resp = ui.interact(visible, ui.scope_id().with("select"), egui::Sense::click_and_drag());
-                let resp = resp.on_hover_cursor(egui::CursorIcon::Text);
-                if resp.drag_started_by(egui::PointerButton::Primary)
-                    && let Some(p) = ui.input(|i| i.pointer.press_origin()).and_then(hit)
-                {
-                    selection = Some((p, p));
-                    resp.request_focus();
+            let visible = egui::Rect::from_min_size(origin + viewport.min.to_vec2(), viewport.size());
+            let resp = ui.interact(visible, ui.scope_id().with("select"), egui::Sense::click_and_drag());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::Text);
+            if resp.drag_started_by(egui::PointerButton::Primary)
+                && let Some(p) = ui.input(|i| i.pointer.press_origin()).and_then(hit)
+            {
+                selection = Some((p, p));
+                resp.request_focus();
+            }
+            if resp.dragged_by(egui::PointerButton::Primary)
+                && let Some(ptr) = resp.interact_pointer_pos()
+            {
+                if let (Some((anchor, _)), Some(p)) = (selection, hit(ptr)) {
+                    selection = Some((anchor, p));
                 }
-                if resp.dragged_by(egui::PointerButton::Primary)
-                    && let Some(ptr) = resp.interact_pointer_pos()
-                {
-                    if let (Some((anchor, _)), Some(p)) = (selection, hit(ptr)) {
-                        selection = Some((anchor, p));
-                    }
-                    // Past the top or bottom edge: scroll, faster the further out.
-                    let out = if ptr.y < visible.top() {
-                        visible.top() - ptr.y
-                    } else if ptr.y > visible.bottom() {
-                        visible.bottom() - ptr.y
-                    } else {
-                        0.0
-                    };
-                    if out != 0.0 {
-                        ui.scroll_with_delta(egui::vec2(0.0, out.clamp(-48.0, 48.0) * 0.7));
-                        ui.ctx().request_repaint();
-                    }
+                // Past the top or bottom edge: scroll, faster the further out.
+                let out = if ptr.y < visible.top() {
+                    visible.top() - ptr.y
+                } else if ptr.y > visible.bottom() {
+                    visible.bottom() - ptr.y
+                } else {
+                    0.0
+                };
+                if out != 0.0 {
+                    ui.scroll_with_delta(egui::vec2(0.0, out.clamp(-48.0, 48.0) * 0.7));
+                    ui.ctx().request_repaint();
                 }
-                if resp.clicked_by(egui::PointerButton::Primary) {
+            }
+            if resp.clicked_by(egui::PointerButton::Primary) {
+                selection = None;
+                resp.request_focus();
+            }
+            let all = || {
+                let first = *rows.lines.first()?;
+                let last = *rows.lines.last()?;
+                let end = plain(&s.lines[last as usize].1).chars().count();
+                Some((Pos { line: s.dropped + first as u64, col: 0 }, Pos { line: s.dropped + last as u64, col: end }))
+            };
+            resp.context_menu(|ui| {
+                if ui.add_enabled(selection.is_some_and(|(a, b)| a != b), egui::Button::new("Copy")).clicked() {
+                    copy = selection.map(|sel| s.selected_text(sel));
+                    ui.close();
+                }
+                if ui.button("Select all").clicked() {
+                    selection = all();
+                    ui.close();
+                }
+                if ui.add_enabled(selection.is_some(), egui::Button::new("Clear selection")).clicked() {
                     selection = None;
-                    resp.request_focus();
-                }
-                let all = || {
-                    let first = *rows.lines.first()?;
-                    let last = *rows.lines.last()?;
-                    let end = plain(&s.lines[last as usize].1).chars().count();
-                    Some((
-                        Pos { line: s.dropped + first as u64, col: 0 },
-                        Pos { line: s.dropped + last as u64, col: end },
-                    ))
-                };
-                resp.context_menu(|ui| {
-                    if ui.add_enabled(selection.is_some_and(|(a, b)| a != b), egui::Button::new("Copy")).clicked() {
-                        copy = selection.map(|sel| s.selected_text(sel));
-                        ui.close();
-                    }
-                    if ui.button("Select all").clicked() {
-                        selection = all();
-                        ui.close();
-                    }
-                    if ui.add_enabled(selection.is_some(), egui::Button::new("Clear selection")).clicked() {
-                        selection = None;
-                        ui.close();
-                    }
-                });
-                if resp.has_focus() {
-                    ui.input(|i| {
-                        for e in &i.events {
-                            match e {
-                                egui::Event::Copy => {
-                                    if let Some(sel) = selection.filter(|(a, b)| a != b) {
-                                        copy = Some(s.selected_text(sel));
-                                    }
-                                }
-                                egui::Event::Key { key: egui::Key::A, pressed: true, modifiers, .. }
-                                    if modifiers.command =>
-                                {
-                                    selection = all();
-                                }
-                                egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => selection = None,
-                                _ => {}
-                            }
-                        }
-                    });
-                }
-
-                let sel = selection.map(|(a, b)| if a <= b { (a, b) } else { (b, a) }).filter(|(a, b)| a != b);
-                let first = rows.tops.partition_point(|&t| t <= viewport.min.y).saturating_sub(1);
-                for r in first..rows.lines.len() {
-                    let top = rows.tops[r];
-                    if top > viewport.max.y {
-                        break;
-                    }
-                    let (galley, chars) = galley_of(r);
-                    let at = origin + egui::vec2(0.0, top);
-                    let abs = s.dropped + rows.lines[r] as u64;
-                    if let Some((a, b)) = sel.filter(|(a, b)| a.line <= abs && abs <= b.line) {
-                        let n = chars.len() - 1;
-                        let from = if abs == a.line { a.col.min(n) } else { 0 };
-                        let to = if abs == b.line { b.col.min(n) } else { n };
-                        // Every cell the selected characters take, without the
-                        // breaks `wrap` put in.
-                        let text: Vec<char> = galley.text().chars().collect();
-                        for g in (chars[from]..chars[to]).filter(|&g| text[g] != '\n') {
-                            let c = galley.pos_from_cursor(egui::text::CCursor::new(g));
-                            let cell =
-                                egui::Rect::from_min_size(at + c.min.to_vec2(), egui::vec2(char_width, c.height()));
-                            ui.painter().rect_filled(cell, 0.0, SELECTION);
-                        }
-                        // A selection that goes on to the next line covers the line end too.
-                        if abs < b.line {
-                            let c = galley.pos_from_cursor(egui::text::CCursor::new(chars[n]));
-                            let cell =
-                                egui::Rect::from_min_size(at + c.min.to_vec2(), egui::vec2(char_width, c.height()));
-                            ui.painter().rect_filled(cell, 0.0, SELECTION);
-                        }
-                    }
-                    ui.painter().galley(at, galley, TEXT);
+                    ui.close();
                 }
             });
+            if resp.has_focus() {
+                ui.input(|i| {
+                    for e in &i.events {
+                        match e {
+                            egui::Event::Copy => {
+                                if let Some(sel) = selection.filter(|(a, b)| a != b) {
+                                    copy = Some(s.selected_text(sel));
+                                }
+                            }
+                            egui::Event::Key { key: egui::Key::A, pressed: true, modifiers, .. }
+                                if modifiers.command =>
+                            {
+                                selection = all();
+                            }
+                            egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => selection = None,
+                            _ => {}
+                        }
+                    }
+                });
+            }
+
+            let sel = selection.map(|(a, b)| if a <= b { (a, b) } else { (b, a) }).filter(|(a, b)| a != b);
+            let first = rows.tops.partition_point(|&t| t <= viewport.min.y).saturating_sub(1);
+            for r in first..rows.lines.len() {
+                let top = rows.tops[r];
+                if top > viewport.max.y {
+                    break;
+                }
+                let (galley, chars) = galley_of(r);
+                let at = origin + egui::vec2(0.0, top);
+                let abs = s.dropped + rows.lines[r] as u64;
+                if let Some((a, b)) = sel.filter(|(a, b)| a.line <= abs && abs <= b.line) {
+                    let n = chars.len() - 1;
+                    let from = if abs == a.line { a.col.min(n) } else { 0 };
+                    let to = if abs == b.line { b.col.min(n) } else { n };
+                    // Every cell the selected characters take, without the
+                    // breaks `wrap` put in.
+                    let text: Vec<char> = galley.text().chars().collect();
+                    for g in (chars[from]..chars[to]).filter(|&g| text[g] != '\n') {
+                        let c = galley.pos_from_cursor(egui::text::CCursor::new(g));
+                        let cell = egui::Rect::from_min_size(at + c.min.to_vec2(), egui::vec2(char_width, c.height()));
+                        ui.painter().rect_filled(cell, 0.0, SELECTION);
+                    }
+                    // A selection that goes on to the next line covers the line end too.
+                    if abs < b.line {
+                        let c = galley.pos_from_cursor(egui::text::CCursor::new(chars[n]));
+                        let cell = egui::Rect::from_min_size(at + c.min.to_vec2(), egui::vec2(char_width, c.height()));
+                        ui.painter().rect_filled(cell, 0.0, SELECTION);
+                    }
+                }
+                ui.painter().galley(at, galley, TEXT);
+            }
+        });
+        let bottom = (out.content_size.y - out.inner_rect.height()).max(0.0);
+        let offset = out.state.clamped_offset().y;
+        // Not while the user scrolls or drags the scroll bar: only once they let go.
+        let let_go = ui.input(|i| !i.is_scrolling() && i.smooth_scroll_delta.y == 0.0 && !i.pointer.any_down());
+        s.pin = selection.is_none() && let_go && back_at_bottom(offset, bottom, s.bottom, row_height / 2.0);
+        if s.pin && offset < bottom {
+            ui.ctx().request_repaint();
+        }
+        s.bottom = bottom;
         s.selection = selection;
         if let Some(text) = copy.filter(|t| !t.is_empty()) {
             ui.ctx().copy_text(text);
         }
     }
+}
+
+/// Whether the output was scrolled back down to its end, and should follow
+/// new lines again. egui only does that when the offset is exactly the
+/// bottom, which a busy log rarely allows: lines arriving while the user
+/// scrolls move the bottom. Scrolled past the end, the bounce back aims at
+/// last frame's bottom, and what speed it has left then carries the view
+/// slowly up, away from the new lines. So last frame's bottom counts too,
+/// and so does being up to `slack` above it.
+fn back_at_bottom(offset: f32, bottom: f32, last_bottom: f32, slack: f32) -> bool {
+    offset >= bottom.min(last_bottom) - slack
 }
 
 /// Distance between wrapped rows as egui lays them out: each row's height is
@@ -923,6 +950,19 @@ mod tests {
     }
 
     #[test]
+    fn follows_again_once_scrolled_to_the_end() {
+        // At the bottom, or at the bottom from before new lines came in.
+        assert!(back_at_bottom(500.0, 500.0, 500.0, 8.0));
+        assert!(back_at_bottom(500.0, 540.0, 500.0, 8.0));
+        assert!(back_at_bottom(495.0, 540.0, 500.0, 8.0));
+        // Still scrolled up.
+        assert!(!back_at_bottom(300.0, 540.0, 500.0, 8.0));
+        assert!(!back_at_bottom(480.0, 500.0, 500.0, 8.0));
+        // Less output than before (a filter): its own bottom counts.
+        assert!(back_at_bottom(100.0, 100.0, 500.0, 8.0));
+    }
+
+    #[test]
     fn copies_the_selected_part_of_each_line() {
         let mut s = session(&["first line", "\x1b[31msecond\x1b[0m line", "third line"]);
         s.update_rows("", 80, 16.0);
@@ -1026,6 +1066,80 @@ mod drag_tests {
         let text = copied.last().expect("Cmd+C copies");
         // The first line is cut where the drag ended (mid-line); the rest are whole.
         assert!(text.lines().count() > 3 && text.lines().skip(1).all(|l| l.starts_with("line ")), "{text}");
+    }
+
+    /// A log that keeps streaming: scrolled up it stays put, and scrolled
+    /// back down to the end it follows the new lines again.
+    #[test]
+    fn follows_again_after_scrolling_back_down() {
+        let mut console = Console::default();
+        let mut s = Session::new("k".into(), "t".into(), Kind::Log, Some("p".into()));
+        s.set_lines((0..300).map(|i| (Stream::Out, format!("line {i:04}"))).collect());
+        console.open(s);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let runner = Runner::new(mpsc::channel().0, Arc::new(|| {}));
+        let mut n = 300;
+        let mut t = 0.0;
+        // One frame in which a line comes in; returns the lines drawn.
+        let mut frame = |console: &mut Console, events: Vec<Event>| {
+            console.sessions[0].append([(Stream::Out, format!("line {n:04}"))]);
+            n += 1;
+            t += 1.0 / 60.0;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 420.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| console.ui(ui, &runner, Some("p")));
+            out.textures_delta.clear();
+            let mut drawn = Vec::new();
+            for c in out.shapes {
+                if let egui::epaint::Shape::Text(text) = c.shape {
+                    drawn.push(text.galley.text().to_string());
+                }
+            }
+            (drawn, format!("line {:04}", n - 1))
+        };
+        let wheel = |dy: f32, phase: egui::TouchPhase| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, dy),
+            phase,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: Default::default(),
+        };
+        let over = Pos2::new(400.0, 250.0);
+        frame(&mut console, vec![Event::PointerMoved(over)]);
+        for _ in 0..3 {
+            let (drawn, newest) = frame(&mut console, vec![]);
+            assert!(drawn.contains(&newest), "follows from the start");
+        }
+
+        // Scroll up: the newest line is out of view and stays so.
+        frame(&mut console, vec![wheel(0.0, egui::TouchPhase::Start)]);
+        for _ in 0..10 {
+            frame(&mut console, vec![wheel(60.0, egui::TouchPhase::Move)]);
+        }
+        frame(&mut console, vec![wheel(0.0, egui::TouchPhase::End)]);
+        for _ in 0..30 {
+            let (drawn, newest) = frame(&mut console, vec![]);
+            assert!(!drawn.contains(&newest), "stays scrolled up");
+        }
+
+        // Scroll back down, past the end, while lines keep coming.
+        frame(&mut console, vec![wheel(0.0, egui::TouchPhase::Start)]);
+        for _ in 0..60 {
+            frame(&mut console, vec![wheel(-60.0, egui::TouchPhase::Move)]);
+        }
+        frame(&mut console, vec![wheel(0.0, egui::TouchPhase::End)]);
+        for _ in 0..30 {
+            frame(&mut console, vec![]);
+        }
+        for _ in 0..30 {
+            let (drawn, newest) = frame(&mut console, vec![]);
+            assert!(drawn.contains(&newest), "follows again: {newest} not in {drawn:?}");
+        }
     }
 }
 
