@@ -52,6 +52,9 @@ pub struct ProjectView {
     refs_task: Option<Task<RefList>>,
     /// Switching the branch the project follows.
     branch_task: Option<Task<ProjectDetail>>,
+    /// Re-reading the clone after a run, which fetched it (a new base image
+    /// in the Dockerfile, new config).
+    reload_task: Option<Task<ProjectDetail>>,
     status_task: Option<Task<ProjectStatus>>,
     /// What the status check is waiting on, and since when.
     status_progress: status::Progress,
@@ -76,6 +79,7 @@ impl ProjectView {
             fetch: None,
             refs_task: None,
             branch_task: None,
+            reload_task: None,
             status_task: None,
             status_progress: status::Progress::default(),
             status_started: None,
@@ -163,6 +167,8 @@ impl ProjectView {
     pub fn on_run_updated(&mut self, ctx: &egui::Context, run: &Run) {
         self.history.on_run_updated(run);
         if run.project == self.name && run.status != "running" {
+            let n = self.name.clone();
+            self.reload_task = Some(Task::spawn(ctx, move || project::load_detail(project::find(&n)?)));
             self.refresh_status(ctx);
             self.load_refs(ctx);
         }
@@ -228,6 +234,19 @@ impl ProjectView {
                 self.load_refs(ctx);
             }
             Some(Err(e)) => self.error = Some(format!("Couldn't change the branch: {e}")),
+            None => {}
+        }
+        match task::poll(&mut self.reload_task) {
+            Some(Ok(d)) => {
+                if self.status_task.is_none()
+                    && let Some(s) = &mut self.status
+                {
+                    s.update_versions(&d);
+                }
+                self.detail = Some(d);
+                self.fetched_at = git::last_fetch(&self.name).or(self.fetched_at);
+            }
+            Some(Err(e)) => self.error = Some(e),
             None => {}
         }
         match task::poll(&mut self.refs_task) {
@@ -1489,8 +1508,6 @@ fn unit_menu_items(
     }
 }
 
-/// The external image this unit builds on, which release of it is running and
-/// whether a newer one is out.
 /// The service's base image and how the running version compares with the
 /// newest upstream release.
 fn image_line(ui: &mut Ui, p: &Palette, stripes: &mut Stripes, unit: &Unit, status: Option<&ProjectStatus>) {
