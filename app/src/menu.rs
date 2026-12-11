@@ -84,7 +84,7 @@ pub fn install(ctx: &egui::Context) -> AppMenu {
 
     let (tx, actions) = mpsc::channel();
     let ctx = ctx.clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         let action = match event.id().0.as_str() {
             "about" => MenuAction::About,
             "updates" => MenuAction::CheckForUpdates,
@@ -98,7 +98,7 @@ pub fn install(ctx: &egui::Context) -> AppMenu {
         };
         let _ = tx.send(action);
         ctx.request_repaint();
-    }));
+    })));
     AppMenu { _menu: menu, actions }
 }
 

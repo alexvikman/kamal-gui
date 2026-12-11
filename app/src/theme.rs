@@ -67,7 +67,7 @@ pub fn install(ctx: &egui::Context) {
     v.window_fill = Color32::WHITE;
     v.extreme_bg_color = Color32::WHITE; // text inputs, scroll areas
     v.faint_bg_color = Color32::from_rgb(0xfa, 0xfa, 0xfa); // striped rows
-    v.code_bg_color = p.subtle;
+    v.code.bg_color = p.subtle;
     v.override_text_color = Some(TEXT);
     v.window_stroke = Stroke::new(1.0, p.border);
     v.window_shadow.color = Color32::from_black_alpha(28);
