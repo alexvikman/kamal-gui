@@ -4,7 +4,7 @@
 
 use crate::config::SshTarget;
 use crate::history::{self, History, Run};
-use crate::kamal::{self, Action};
+use crate::kamal::{self, ALL_ACCESSORIES, Action};
 use crate::project::{self, Unit};
 use crate::settings::Settings;
 use crate::{env, git, secrets, status};
@@ -394,6 +394,19 @@ fn execute(
     let mut co = checkout(project_name, action.uses_ref(), git_ref)?;
     if let Action::Accessory { name, .. } = action
         && co.from_worktree
+        && name == ALL_ACCESSORIES
+    {
+        // Runs with the deployed config, so say which ones that leaves out.
+        let latest = checkout_latest(project_name)?;
+        let deployed = accessory_names(&co.worktree, unit_ids);
+        for name in accessory_names(&latest.worktree, unit_ids).difference(&deployed) {
+            out.info(format!(
+                "› Skipping {name}: it is not in the last deployed commit ({}). Boot it on its own, or deploy first.",
+                co.commit.short
+            ));
+        }
+    } else if let Action::Accessory { name, .. } = action
+        && co.from_worktree
         && !has_accessory(&co.worktree, unit_ids, name)
     {
         let latest = checkout_latest(project_name)?;
@@ -525,6 +538,17 @@ fn has_accessory(wt: &Path, unit_ids: &[String], name: &str) -> bool {
     let (targets, _) = project::targets_in_dir(wt);
     let units: Vec<&Unit> = targets.iter().flat_map(|t| &t.units).collect();
     unit_ids.iter().all(|id| units.iter().any(|u| &u.id == id && u.config.accessories.iter().any(|a| a.name == name)))
+}
+
+/// Names of the accessories in these units' deploy configs.
+fn accessory_names(wt: &Path, unit_ids: &[String]) -> BTreeSet<String> {
+    let (targets, _) = project::targets_in_dir(wt);
+    targets
+        .iter()
+        .flat_map(|t| &t.units)
+        .filter(|u| unit_ids.contains(&u.id))
+        .flat_map(|u| u.config.accessories.iter().map(|a| a.name.clone()))
+        .collect()
 }
 
 fn find_units(wt: &Path, unit_ids: &[String], commit: &git::Commit) -> Result<Vec<Unit>, String> {
@@ -698,6 +722,8 @@ mod tests {
         assert!(has_accessory(&dir, &unit, "redis"));
         assert!(!has_accessory(&dir, &unit, "vector"));
         assert!(!has_accessory(&dir, &["config/deploy.workers.yml".to_string()], "redis"));
+        assert_eq!(accessory_names(&dir, &unit), BTreeSet::from(["redis".to_string()]));
+        assert!(accessory_names(&dir, &["config/deploy.workers.yml".to_string()]).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

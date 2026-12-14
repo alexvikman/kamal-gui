@@ -74,7 +74,9 @@ The `kgui` command in your terminal is updated along with the app when it is the
   and the clone follows origin when a tag is moved or deleted there.
 - **Accessory commands use the last deployed commit**, like everything else that isn't a deploy. An
   accessory that was added after it runs from the latest commit on the followed branch, so it can
-  be booted before the first deploy that needs it.
+  be booted before the first deploy that needs it. The menu of a host's line only touches that host
+  (`--hosts`). **Accessories** in a service's menu runs on every host the accessory is configured for,
+  and has reboot, boot and details for all accessories at once.
 - **Each project follows a branch**: origin's default branch unless you pick another one from the
   branch name under the project's title (or with `kgui branch`). Deploy defaults to it, and
   "behind" counts from it.

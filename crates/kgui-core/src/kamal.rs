@@ -59,6 +59,10 @@ fn version_key(dir: &Path) -> Vec<u64> {
         .collect()
 }
 
+/// Kamal's name for every accessory in the config. It takes it for `boot`,
+/// `reboot`, `details` and `remove`, not for `start`, `stop` or `restart`.
+pub const ALL_ACCESSORIES: &str = "all";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
@@ -71,10 +75,15 @@ pub enum Action {
     AppDetails,
     LockStatus,
     LockRelease,
-    /// `kamal accessory <verb> <name>`, e.g. boot redis.
+    /// `kamal accessory <verb> <name>`, e.g. boot redis. See also
+    /// [`ALL_ACCESSORIES`].
     Accessory {
         name: String,
         verb: AccessoryVerb,
+        /// Only on this host. Without it kamal goes to every host the
+        /// accessory is configured for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
     Custom {
         args: Vec<String>,
@@ -120,8 +129,11 @@ impl Action {
             Action::AppDetails => vec!["app", "details"],
             Action::LockStatus => vec!["lock", "status"],
             Action::LockRelease => vec!["lock", "release"],
-            Action::Accessory { name, verb } => {
+            Action::Accessory { name, verb, host } => {
                 let mut args = vec!["accessory".to_string(), verb.as_str().to_string(), name.clone()];
+                if let Some(host) = host {
+                    args.extend(["--hosts".to_string(), host.clone()]);
+                }
                 // The app has already asked; kamal would otherwise prompt on stdin.
                 if *verb == AccessoryVerb::Remove {
                     args.push("-y".into());
@@ -147,7 +159,15 @@ impl Action {
         let word = crate::config::is_name;
         match self {
             Action::Rollback { version } => anyhow::ensure!(word(version), "refusing unsafe version {version:?}"),
-            Action::Accessory { name, .. } => anyhow::ensure!(word(name), "refusing unsafe accessory name {name:?}"),
+            Action::Accessory { name, host, .. } => {
+                anyhow::ensure!(word(name), "refusing unsafe accessory name {name:?}");
+                // `--hosts` also takes lists and wildcards, which would reach more than one.
+                let single =
+                    |h: &str| !h.starts_with('-') && h.chars().all(|c| c.is_ascii_alphanumeric() || "_.-:".contains(c));
+                if let Some(host) = host {
+                    anyhow::ensure!(!host.is_empty() && single(host), "refusing unsafe host {host:?}");
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -179,9 +199,12 @@ mod tests {
 
     #[test]
     fn accessory_commands() {
-        let a = |verb| Action::Accessory { name: "redis".into(), verb };
+        let a = |verb| Action::Accessory { name: "redis".into(), verb, host: None };
         assert_eq!(a(AccessoryVerb::Boot).kamal_args(), ["accessory", "boot", "redis"]);
         assert_eq!(a(AccessoryVerb::Remove).kamal_args(), ["accessory", "remove", "redis", "-y"]);
+        let on = |verb| Action::Accessory { name: "redis".into(), verb, host: Some("10.0.0.1".into()) };
+        assert_eq!(on(AccessoryVerb::Reboot).kamal_args(), ["accessory", "reboot", "redis", "--hosts", "10.0.0.1"]);
+        assert_eq!(on(AccessoryVerb::Remove).kamal_args().last().unwrap(), "-y");
         assert!(a(AccessoryVerb::Reboot).needs_secrets());
         assert!(!a(AccessoryVerb::Restart).needs_secrets());
         assert!(!a(AccessoryVerb::Boot).uses_ref());
@@ -196,9 +219,15 @@ mod tests {
         assert!(rollback("v1 -h evil").check().is_err());
         assert!(rollback("").check().is_err());
         assert_eq!(rollback("åäöåäöåäö").label(), "rollback åäöåäöå");
-        let accessory = |n: &str| Action::Accessory { name: n.into(), verb: AccessoryVerb::Boot };
+        let accessory = |n: &str| Action::Accessory { name: n.into(), verb: AccessoryVerb::Boot, host: None };
         assert!(accessory("redis").check().is_ok());
         assert!(accessory("-y").check().is_err());
+        let on = |h: &str| Action::Accessory { name: "redis".into(), verb: AccessoryVerb::Stop, host: Some(h.into()) };
+        assert!(on("10.0.0.1").check().is_ok());
+        assert!(on("db-1.example.com").check().is_ok());
+        for host in ["", "-y", "10.0.0.*", "10.0.0.1,10.0.0.2"] {
+            assert!(on(host).check().is_err(), "{host:?}");
+        }
         assert!(Action::Custom { args: vec!["app".into(), "exec".into(), "-i".into()] }.check().is_ok());
     }
 
