@@ -6,8 +6,8 @@
 //! Before running kamal, the app scans those references, fetches every
 //! 1Password item once (one Touch ID prompt, one `op` call per item), and
 //! hands the values to kamal's process as `KGUI_SECRET_<hex(ref)>` env vars.
-//! `kgui secret` then answers from the environment. Run from a terminal
-//! without the app, `kgui secret` falls back to calling `op` itself.
+//! `kgui secret` then answers from the environment. `kgui kamal …` does the
+//! same in a terminal; under plain `kamal`, every `kgui secret` calls `op`.
 //! Values are only ever held in memory.
 
 use crate::env::{command, run};
@@ -138,6 +138,15 @@ pub fn scan_dir(dir: &Path) -> Vec<SecretRef> {
     let set: BTreeSet<SecretRef> =
         secret_files(dir).iter().filter_map(|p| std::fs::read_to_string(p).ok()).flat_map(|t| scan(&t)).collect();
     set.into_iter().collect()
+}
+
+/// References in the files Kamal reads for this destination. With a custom
+/// `secrets_path` those don't exist, and every secrets file counts.
+pub fn scan_for(dir: &Path, destination: Option<&str>) -> Vec<SecretRef> {
+    let files = kamal_secret_files(None, destination);
+    let set: BTreeSet<SecretRef> =
+        files.iter().filter_map(|f| std::fs::read_to_string(dir.join(f)).ok()).flat_map(|t| scan(&t)).collect();
+    if set.is_empty() { scan_dir(dir) } else { set.into_iter().collect() }
 }
 
 #[derive(Deserialize)]
@@ -306,6 +315,19 @@ pub fn migrate_legacy(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scans_only_the_files_of_the_destination() {
+        let dir = std::env::temp_dir().join(format!("kgui-scan-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".kamal")).unwrap();
+        for (file, item) in [("secrets", "main"), ("secrets.demo", "demo"), ("secrets-common", "common")] {
+            std::fs::write(dir.join(".kamal").join(file), format!("A=$(kgui secret op://v/{item}/A)\n")).unwrap();
+        }
+        let items = |d| scan_for(&dir, d).into_iter().map(|r| r.item).collect::<Vec<_>>();
+        assert_eq!(items(None), ["common", "main"]);
+        assert_eq!(items(Some("demo")), ["common", "demo"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn parse_and_scan() {

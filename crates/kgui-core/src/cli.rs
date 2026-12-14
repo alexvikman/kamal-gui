@@ -5,10 +5,12 @@
 use crate::settings::Settings;
 use crate::{build_info, project, secrets, status};
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 const USAGE: &str = "kgui — Kamal GUI command line
 
+  kgui kamal ARGS…                        Run kamal here, reading each 1Password item only once
   kgui secret op://VAULT/ITEM/FIELD       Print a secret (for .kamal/secrets)
   kgui migrate-secrets [--write] FILE…    Replace op-read-item-field calls with kgui secret
   kgui projects                           List projects and their deploy targets
@@ -27,6 +29,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
     let sub = args.get(1)?.as_str();
     let rest = &args[2..];
     let result = match sub {
+        "kamal" => run_kamal(rest),
         "secret" => secret(rest),
         "migrate-secrets" => migrate(rest),
         "projects" => projects(),
@@ -94,6 +97,48 @@ fn secret(args: &[String]) -> Result<()> {
     // `$(…)` strips trailing newlines anyway; print the value as-is.
     print!("{value}");
     Ok(())
+}
+
+/// Run the terminal's own `kamal` in the current directory with its secrets
+/// already read. Kamal runs `kgui secret` once per line in `.kamal/secrets`,
+/// and without the values in the environment each of those calls `op`.
+fn run_kamal(args: &[String]) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = std::process::Command::new("kamal");
+    cmd.args(args);
+    if may_read_secrets(args) {
+        let refs = secrets::scan_for(Path::new("."), destination(args));
+        if !refs.is_empty() {
+            let items: BTreeSet<_> = refs.iter().map(|r| (&r.vault, &r.item)).collect();
+            eprintln!("kgui: reading {} secrets ({} items) from 1Password…", refs.len(), items.len());
+            let account = std::env::var("KGUI_OP_ACCOUNT").unwrap_or_else(|_| Settings::load().op_account);
+            cmd.envs(secrets::resolve_all(&account, &refs)?);
+        }
+    }
+    // Replaces this process, so Ctrl-C, prompts and the exit code are kamal's own.
+    Err(cmd.exec()).context("could not start kamal")
+}
+
+/// False for kamal commands that never read the secrets. Getting one wrong
+/// only costs time: `kgui secret` still reads what is missing by itself.
+fn may_read_secrets(args: &[String]) -> bool {
+    let mut words = args.iter().map(String::as_str).filter(|a| !a.starts_with('-'));
+    let asks_for_help = args.iter().any(|a| a == "--help" || a == "-h");
+    match (words.next(), words.next()) {
+        _ if asks_for_help => false,
+        (None, _) | (Some("audit" | "docs" | "help" | "init" | "lock" | "version"), _) => false,
+        (_, Some("containers" | "details" | "images" | "logs" | "version")) => false,
+        _ => true,
+    }
+}
+
+/// The value of `-d` / `--destination`.
+fn destination(args: &[String]) -> Option<&str> {
+    args.iter().enumerate().find_map(|(i, a)| match a.as_str() {
+        "-d" | "--destination" => args.get(i + 1).map(String::as_str),
+        _ => a.strip_prefix("--destination="),
+    })
 }
 
 fn migrate(args: &[String]) -> Result<()> {
@@ -262,6 +307,35 @@ mod tests {
         assert_eq!(main(&args(&["kgui"])), 2);
         assert_eq!(main(&args(&["kgui", "deploy"])), 2);
         assert_eq!(main(&args(&["kgui", "--version"])), 0);
+    }
+
+    #[test]
+    fn only_kamal_commands_that_need_secrets_read_them() {
+        for yes in [
+            &["deploy"][..],
+            &["accessory", "boot", "vector", "-v"],
+            &["app", "exec", "-i", "sh"],
+            &["-v", "deploy", "-d", "staging"],
+        ] {
+            assert!(may_read_secrets(&args(yes)), "{yes:?}");
+        }
+        for no in [
+            &[][..],
+            &["lock", "release"],
+            &["accessory", "logs", "vector"],
+            &["app", "details"],
+            &["deploy", "--help"],
+        ] {
+            assert!(!may_read_secrets(&args(no)), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn finds_the_destination() {
+        assert_eq!(destination(&args(&["deploy"])), None);
+        assert_eq!(destination(&args(&["deploy", "-d", "demo"])), Some("demo"));
+        assert_eq!(destination(&args(&["deploy", "--destination=demo"])), Some("demo"));
+        assert_eq!(destination(&args(&["deploy", "-d"])), None);
     }
 
     #[test]

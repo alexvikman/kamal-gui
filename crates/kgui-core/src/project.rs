@@ -95,7 +95,7 @@ pub fn add(url: &str) -> Result<Project> {
     Ok(project)
 }
 
-/// Remove from the registry and delete the app's clone and worktree.
+/// Remove from the registry and delete the app's clone and worktrees.
 /// Run history is kept.
 pub fn remove(name: &str) -> Result<()> {
     let guard = registry_lock();
@@ -107,7 +107,7 @@ pub fn remove(name: &str) -> Result<()> {
     }
     save(&projects)?;
     drop(guard);
-    for dir in [git::worktree_dir(name), git::mirror_dir(name)] {
+    for dir in [git::worktree_dir(name), git::latest_worktree_dir(name), git::mirror_dir(name)] {
         if dir.exists() {
             std::fs::remove_dir_all(&dir).with_context(|| format!("could not delete {}", dir.display()))?;
         }

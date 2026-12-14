@@ -154,7 +154,9 @@ impl Action {
     }
 
     /// Deploys check out the requested ref. Everything else runs against the
-    /// commit that is already in the deploy worktree (normally what's live).
+    /// commit that is already in the deploy worktree (normally what's live),
+    /// except an accessory that isn't in it yet: that one runs against the
+    /// latest commit of the followed branch.
     pub fn uses_ref(&self) -> bool {
         matches!(self, Action::Deploy | Action::Redeploy)
     }

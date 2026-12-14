@@ -13,6 +13,9 @@ use std::time::Duration;
 /// Branch the deploy worktree sits on. Kamal clones the worktree for its
 /// build and fetches from it, so HEAD must be on a branch, not detached.
 const DEPLOY_BRANCH: &str = "kgui-deploy";
+/// Branch of the latest worktree. Its own, since moving a branch moves every
+/// worktree that sits on it.
+const LATEST_BRANCH: &str = "kgui-latest";
 
 pub fn mirror_dir(project: &str) -> PathBuf {
     data_dir().join("repos").join(format!("{project}.git"))
@@ -27,6 +30,12 @@ pub fn last_fetch(project: &str) -> Option<i64> {
 
 pub fn worktree_dir(project: &str) -> PathBuf {
     data_dir().join("worktrees").join(project)
+}
+
+/// Where commands run that need a newer commit than the deployed one. Apart
+/// from the deploy worktree, whose commit counts as the last deployed one.
+pub fn latest_worktree_dir(project: &str) -> PathBuf {
+    data_dir().join("latest-worktrees").join(project)
 }
 
 fn git(mirror: &Path) -> Command {
@@ -352,9 +361,17 @@ pub fn show(mirror: &Path, rev: &str, path: &str) -> Option<String> {
 /// Check out `sha` in the project's deploy worktree (created on first use)
 /// and wipe anything left from earlier runs.
 pub fn prepare_worktree(project: &str, mirror: &Path, sha: &str) -> Result<PathBuf> {
-    let wt = worktree_dir(project);
+    checkout_worktree(worktree_dir(project), DEPLOY_BRANCH, mirror, sha)
+}
+
+/// Same as [`prepare_worktree`], in the project's latest worktree.
+pub fn prepare_latest_worktree(project: &str, mirror: &Path, sha: &str) -> Result<PathBuf> {
+    checkout_worktree(latest_worktree_dir(project), LATEST_BRANCH, mirror, sha)
+}
+
+fn checkout_worktree(wt: PathBuf, branch: &str, mirror: &Path, sha: &str) -> Result<PathBuf> {
     if wt.join(".git").exists() {
-        run(git_in(&wt).args(["checkout", "--quiet", "--force", "-B", DEPLOY_BRANCH, sha]))?;
+        run(git_in(&wt).args(["checkout", "--quiet", "--force", "-B", branch, sha]))?;
         run(git_in(&wt).args(["clean", "-ffdxq"]))?;
     } else {
         if wt.exists() {
@@ -362,7 +379,7 @@ pub fn prepare_worktree(project: &str, mirror: &Path, sha: &str) -> Result<PathB
         }
         std::fs::create_dir_all(wt.parent().unwrap())?;
         let _ = run(git(mirror).args(["worktree", "prune"]));
-        run(git(mirror).args(["worktree", "add", "--quiet", "--force", "-B", DEPLOY_BRANCH]).arg(&wt).arg(sha))?;
+        run(git(mirror).args(["worktree", "add", "--quiet", "--force", "-B", branch]).arg(&wt).arg(sha))?;
     }
     let head = run(git_in(&wt).args(["rev-parse", "HEAD"]))?;
     if head != sha {
@@ -471,6 +488,22 @@ mod tests {
     fn fetch_local(mirror: &Path) {
         run(git(mirror).args(["fetch", "--quiet", "--prune", "--no-tags", "origin"]).args(FETCH_REFSPECS)).unwrap();
         let _ = run(git(mirror).args(["remote", "set-head", "origin", "--auto"]));
+    }
+
+    #[test]
+    fn the_latest_worktree_leaves_the_deploy_worktree_alone() {
+        let (origin, mirror, good, evil) = origin_and_mirror("latest-worktree");
+        let dir = mirror.parent().unwrap().to_path_buf();
+        let head = |wt: &Path| run(git_in(wt).args(["rev-parse", "HEAD"])).unwrap();
+
+        let deploy = checkout_worktree(dir.join("deploy"), DEPLOY_BRANCH, &mirror, &good).unwrap();
+        // Twice: the first call adds the worktree, the second one reuses it.
+        for _ in 0..2 {
+            let latest = checkout_worktree(dir.join("latest"), LATEST_BRANCH, &mirror, &evil).unwrap();
+            assert_eq!(head(&latest), evil);
+            assert_eq!(head(&deploy), good);
+        }
+        std::fs::remove_dir_all(origin.parent().unwrap()).unwrap();
     }
 
     /// Anyone who can push a tag could otherwise point "main" at any commit:

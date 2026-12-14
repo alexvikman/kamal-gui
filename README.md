@@ -72,6 +72,9 @@ The `kgui` command in your terminal is updated along with the app when it is the
   You can keep working (dirty tree and all) while a deploy runs. Branches and tags are always
   looked up by their full name, so a tag called `origin/main` can never be deployed as the branch,
   and the clone follows origin when a tag is moved or deleted there.
+- **Accessory commands use the last deployed commit**, like everything else that isn't a deploy. An
+  accessory that was added after it runs from the latest commit on the followed branch, so it can
+  be booted before the first deploy that needs it.
 - **Each project follows a branch**: origin's default branch unless you pick another one from the
   branch name under the project's title (or with `kgui branch`). Deploy defaults to it, and
   "behind" counts from it.
@@ -108,7 +111,9 @@ APP_KEY=$(kgui secret op://deploy/my-app/APP_KEY)
 
 Before running kamal, the app reads every reference with **one `op` call per item**
 (one Touch ID prompt) and passes the values to the kamal process through environment
-variables. Nothing is written to disk. Run from a terminal, `kgui secret` calls `op` itself.
+variables. Nothing is written to disk. In a terminal, use
+`kgui kamal …` for the same: under plain `kamal`, every `kgui secret` calls `op` itself, which takes
+over a second per secret while kamal prints nothing.
 A field missing in 1Password is an error; an empty field resolves to an empty string.
 
 Migrate files that use the old bash adapter (`op-read-item-field`). Without `--write` it only
@@ -144,6 +149,7 @@ kgui remove PROJECT                    # remove a project and its clone
 kgui fetch PROJECT                     # fetch from origin
 kgui branch PROJECT [BRANCH|--default] # show or set the branch a project follows
 kgui status PROJECT                    # containers per host
+kgui kamal ARGS…                       # run kamal here, reading each 1Password item only once
 kgui secret op://VAULT/ITEM/FIELD      # for .kamal/secrets
 kgui migrate-secrets [--write] FILE…
 kgui doctor                            # which kgui, kamal, op, gh, git and ssh are used

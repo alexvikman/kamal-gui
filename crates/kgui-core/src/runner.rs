@@ -391,7 +391,20 @@ fn execute(
     let settings = Settings::load();
     out.info(format!("› Fetching {project_name} from origin…"));
 
-    let co = checkout(project_name, action.uses_ref(), git_ref)?;
+    let mut co = checkout(project_name, action.uses_ref(), git_ref)?;
+    if let Action::Accessory { name, .. } = action
+        && co.from_worktree
+        && !has_accessory(&co.worktree, unit_ids, name)
+    {
+        let latest = checkout_latest(project_name)?;
+        if has_accessory(&latest.worktree, unit_ids, name) {
+            out.info(format!(
+                "› {name} is not in the last deployed commit ({}), using the latest one instead",
+                co.commit.short
+            ));
+            co = latest;
+        }
+    }
     let (wt, commit) = (co.worktree, co.commit);
     let rev = git::short_rev(&co.rev);
     if let Ok(h) = History::open() {
@@ -494,6 +507,24 @@ fn checkout(project_name: &str, uses_ref: bool, git_ref: Option<String>) -> anyh
     let commit = git::resolve(&mirror, &rev)?;
     let worktree = git::prepare_worktree(&p.name, &mirror, &commit.sha)?;
     Ok(Checkout { rev, commit, from_worktree, worktree })
+}
+
+/// Check out the newest commit of the branch the project follows, without
+/// touching the deploy worktree. Expects [`checkout`] to have fetched.
+fn checkout_latest(project_name: &str) -> anyhow::Result<Checkout> {
+    let p = project::find(project_name)?;
+    let mirror = git::mirror_dir(&p.name);
+    let rev = git::tracked_branch(&mirror, p.branch.as_deref());
+    let commit = git::resolve(&mirror, &rev)?;
+    let worktree = git::prepare_latest_worktree(&p.name, &mirror, &commit.sha)?;
+    Ok(Checkout { rev, commit, from_worktree: false, worktree })
+}
+
+/// Whether every one of these units has the accessory in its deploy config.
+fn has_accessory(wt: &Path, unit_ids: &[String], name: &str) -> bool {
+    let (targets, _) = project::targets_in_dir(wt);
+    let units: Vec<&Unit> = targets.iter().flat_map(|t| &t.units).collect();
+    unit_ids.iter().all(|id| units.iter().any(|u| &u.id == id && u.config.accessories.iter().any(|a| a.name == name)))
 }
 
 fn find_units(wt: &Path, unit_ids: &[String], commit: &git::Commit) -> Result<Vec<Unit>, String> {
@@ -653,6 +684,21 @@ mod tests {
         let (lines, _) = collect(&rx, &key);
         assert!(lines.contains(&(Stream::Out, "one".into())));
         assert!(lines.contains(&(Stream::Err, "two".into())));
+    }
+
+    #[test]
+    fn finds_accessories_in_the_deploy_config() {
+        let dir = std::env::temp_dir().join(format!("kgui-accessory-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let base = "service: s\nimage: i\nservers:\n  web:\n    - 10.0.0.1\nregistry:\n  username: u\nbuilder:\n  arch: amd64\n";
+        let redis = "accessories:\n  redis:\n    image: redis\n    host: 10.0.0.1\n";
+        std::fs::write(dir.join("config/deploy.yml"), format!("{base}{redis}")).unwrap();
+
+        let unit = ["config/deploy.yml".to_string()];
+        assert!(has_accessory(&dir, &unit, "redis"));
+        assert!(!has_accessory(&dir, &unit, "vector"));
+        assert!(!has_accessory(&dir, &["config/deploy.workers.yml".to_string()], "redis"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
