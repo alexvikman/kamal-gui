@@ -479,7 +479,13 @@ mod tests {
     }
 
     fn in_origin(origin: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git").arg("-C").arg(origin).args(args).output().unwrap();
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(origin)
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }

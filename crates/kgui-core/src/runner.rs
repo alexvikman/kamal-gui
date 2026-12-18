@@ -11,7 +11,7 @@ use crate::{env, git, secrets, status};
 use anyhow::Context;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -94,6 +94,8 @@ pub struct Runner {
 struct Inner {
     tx: Sender<Event>,
     notify: Notify,
+    /// Coalesces repaints until the UI clears it before draining the channel.
+    notify_pending: AtomicBool,
     /// Cancel flags for running sessions, keyed `run:<id>` / `log:<n>`.
     cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// One kamal run per project at a time (they share the deploy worktree).
@@ -111,6 +113,7 @@ impl Runner {
             inner: Arc::new(Inner {
                 tx,
                 notify,
+                notify_pending: AtomicBool::new(false),
                 cancels: Mutex::default(),
                 locks: Mutex::default(),
                 next_log: AtomicU64::new(0),
@@ -118,9 +121,16 @@ impl Runner {
         }
     }
 
+    /// Call before draining the event channel so subsequent events wake the UI again.
+    pub fn clear_notify(&self) {
+        self.inner.notify_pending.store(false, Ordering::SeqCst);
+    }
+
     fn send(&self, event: Event) {
         let _ = self.inner.tx.send(event);
-        (self.inner.notify)();
+        if !self.inner.notify_pending.swap(true, Ordering::SeqCst) {
+            (self.inner.notify)();
+        }
     }
 
     fn register(&self, key: &str) -> Arc<AtomicBool> {
@@ -218,6 +228,7 @@ impl Runner {
                 Status::Cancelled => "Cancelled".to_string(),
                 _ => format!("✗ Failed{}", code.map(|c| format!(" (exit {c})")).unwrap_or_default()),
             });
+            out.flush();
             if let Ok(h) = History::open() {
                 let _ = h.finish(run_id, status.as_str(), code);
                 if let Ok(Some(run)) = h.get(run_id) {
@@ -265,7 +276,7 @@ impl Runner {
 struct Output {
     runner: Runner,
     key: String,
-    file: Mutex<Option<File>>,
+    file: Mutex<Option<BufWriter<File>>>,
     /// Secret values to mask in everything emitted, longest first.
     masked: Mutex<Vec<String>>,
     /// The output shows kamal's SSH agent giving up (see [`AGENT_GAVE_UP`]).
@@ -288,8 +299,9 @@ const MIN_MASKED_LEN: usize = 8;
 impl Output {
     fn new(runner: Runner, key: String, log_file: Option<std::path::PathBuf>) -> Arc<Self> {
         use std::os::unix::fs::OpenOptionsExt;
-        let file =
-            log_file.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(p).ok());
+        let file = log_file.and_then(|p| {
+            std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(p).ok().map(BufWriter::new)
+        });
         Arc::new(Self {
             runner,
             key,
@@ -297,6 +309,12 @@ impl Output {
             masked: Mutex::default(),
             agent_gave_up: AtomicBool::new(false),
         })
+    }
+
+    fn flush(&self) {
+        if let Some(f) = self.file.lock().unwrap().as_mut() {
+            let _ = f.flush();
+        }
     }
 
     /// Never show these values, in the console or the stored log, should a
@@ -329,6 +347,9 @@ impl Output {
                 Stream::Info => 'I',
             };
             let _ = writeln!(f, "{tag} {line}");
+            if stream == Stream::Info {
+                let _ = f.flush();
+            }
         }
         self.runner.send(Event::Line { key: self.key.clone(), stream, line });
     }
@@ -784,5 +805,26 @@ mod tests {
         let started = Instant::now();
         assert!(matches!(run_process(&out, cmd, &cancel), Err(RunError::Cancelled)));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn coalesces_notifications_until_cleared() {
+        let (tx, rx) = mpsc::channel();
+        let wakes = Arc::new(AtomicU64::new(0));
+        let w = wakes.clone();
+        let runner = Runner::new(
+            tx,
+            Arc::new(move || {
+                w.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        for i in 0..10 {
+            runner.send(Event::Line { key: "k".into(), stream: Stream::Out, line: format!("l{i}") });
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        runner.clear_notify();
+        while rx.try_recv().is_ok() {}
+        runner.send(Event::End { key: "k".into(), status: Status::Ok });
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
     }
 }

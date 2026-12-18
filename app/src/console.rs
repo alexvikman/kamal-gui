@@ -2,12 +2,13 @@
 //! stream or interactive session. Tabs belong to a project and only show while that project is open
 //! ("All runs" shows every tab).
 
+use crate::task::{self, Task};
 use crate::terminal::Terminal;
 use crate::{ansi, theme};
 use egui::{Color32, CornerRadius, FontId, Margin, RichText, ScrollArea, Stroke, Ui, Visuals};
 use kgui_core::history::Run;
 use kgui_core::runner::{self, Event, Runner, Status, Stream};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 const MAX_LINES: usize = 50_000;
 /// Vertical gap between output lines.
@@ -41,13 +42,15 @@ pub struct Session {
     /// Short description, e.g. "deploy default".
     pub label: String,
     pub started_at: i64,
-    lines: Vec<(Stream, String)>,
+    lines: VecDeque<(Stream, String)>,
     /// Display width of each line in characters (ANSI codes removed).
-    widths: Vec<u32>,
+    widths: VecDeque<u32>,
     /// Lines dropped from the front so far (keeps memory bounded).
     dropped: u64,
     /// Row positions for the current filter and width (see `update_rows`).
     rows: Option<Rows>,
+    /// Background log file read when replaying a finished run from history.
+    load_log: Option<Task<Vec<(Stream, String)>>>,
     pub status: Status,
     /// A deploy waiting for a free slot (see `runner::MAX_PARALLEL_DEPLOYS`).
     pub queued: bool,
@@ -72,21 +75,37 @@ struct Pos {
     col: usize,
 }
 
-/// Where each visible output line sits. Built incrementally as lines arrive,
-/// rebuilt only when the filter, the width or the font changes. The console
-/// font is monospaced and lines wrap at any character, so a line's height
-/// follows from its length and nothing has to be laid out to know it.
+/// Where each visible output line sits. Built incrementally as lines arrive
+/// and trimmed in O(1) from the front when old lines are dropped, rebuilt only
+/// when the filter, the width or the font changes. The console font is
+/// monospaced and lines wrap at any character, so a line's height follows from
+/// its length and nothing has to be laid out to know it.
 struct Rows {
     filter: String,
     cols: usize,
     row_height: f32,
-    dropped: u64,
-    /// Lines considered so far.
-    scanned: usize,
-    /// Indices into `lines` that match the filter.
-    lines: Vec<u32>,
-    /// Top of each entry in `lines`, plus the total height at the end.
-    tops: Vec<f32>,
+    /// Absolute index of the next line to inspect (`dropped + lines.len()`).
+    scanned: u64,
+    /// Absolute line numbers that match the filter.
+    lines: VecDeque<u64>,
+    /// Cumulative y positions (offset by `top_offset`), plus the total at the end.
+    tops: VecDeque<f32>,
+    /// Offset subtracted from every entry in `tops` (the y of the first kept row).
+    top_offset: f32,
+}
+
+impl Rows {
+    fn top(&self, r: usize) -> f32 {
+        self.tops[r] - self.top_offset
+    }
+
+    fn total_height(&self) -> f32 {
+        *self.tops.back().unwrap() - self.top_offset
+    }
+
+    fn row_at_y(&self, y: f32) -> usize {
+        self.tops.partition_point(|&t| t - self.top_offset <= y).saturating_sub(1)
+    }
 }
 
 /// Characters a line occupies on screen: ANSI escapes take none, tabs four.
@@ -123,10 +142,11 @@ impl Session {
             units: Vec::new(),
             label: String::new(),
             started_at: chrono::Utc::now().timestamp_millis(),
-            lines: Vec::new(),
-            widths: Vec::new(),
+            lines: VecDeque::new(),
+            widths: VecDeque::new(),
             dropped: 0,
             rows: None,
+            load_log: None,
             status: Status::Running,
             queued: false,
             replay: false,
@@ -141,28 +161,43 @@ impl Session {
         self.kind == Kind::Run && self.status == Status::Running && !self.replay
     }
 
-    pub fn lines(&self) -> &[(Stream, String)] {
-        &self.lines
-    }
-
     pub fn set_lines(&mut self, lines: Vec<(Stream, String)>) {
         self.lines.clear();
         self.widths.clear();
+        self.dropped = 0;
         self.rows = None;
         self.append(lines);
     }
 
     fn append(&mut self, batch: impl IntoIterator<Item = (Stream, String)>) {
         for (stream, line) in batch {
-            self.widths.push(display_width(&line));
-            self.lines.push((stream, line));
+            self.widths.push_back(display_width(&line));
+            self.lines.push_back((stream, line));
         }
-        if self.lines.len() > MAX_LINES {
-            let drop = self.lines.len() - MAX_LINES;
-            self.lines.drain(..drop);
-            self.widths.drain(..drop);
-            self.dropped += drop as u64;
+        while self.lines.len() > MAX_LINES {
+            self.lines.pop_front();
+            self.widths.pop_front();
+            self.dropped += 1;
         }
+    }
+
+    fn poll(&mut self) {
+        if let Some(res) = task::poll(&mut self.load_log) {
+            let lines = res.unwrap_or_else(|e| vec![(Stream::Err, e)]);
+            self.set_lines(lines);
+        }
+    }
+
+    /// Plain text of all lines (ANSI escapes stripped), for the toolbar Copy button.
+    fn plain_text(&self) -> String {
+        let mut out = String::new();
+        for (i, (_, line)) in self.lines.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&ansi::strip(line));
+        }
+        out
     }
 
     /// The selected text, one output line per line, in the order shown (so
@@ -170,13 +205,19 @@ impl Session {
     fn selected_text(&self, (a, b): (Pos, Pos)) -> String {
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
         let Some(rows) = &self.rows else { return String::new() };
+        let start = rows.lines.partition_point(|&abs| abs < a.line);
         let mut out = Vec::new();
-        for &i in &rows.lines {
-            let abs = self.dropped + i as u64;
-            if abs < a.line || abs > b.line {
-                continue;
+        for &abs in rows.lines.range(start..) {
+            if abs > b.line {
+                break;
             }
-            let text = plain(&self.lines[i as usize].1);
+            let Some(idx) = abs.checked_sub(self.dropped).map(|i| i as usize) else {
+                continue;
+            };
+            let Some((_, raw)) = self.lines.get(idx) else {
+                continue;
+            };
+            let text = ansi::strip(raw);
             let from = if abs == a.line { a.col } else { 0 };
             let to = if abs == b.line { b.col } else { usize::MAX };
             out.push(text.chars().skip(from).take(to.saturating_sub(from)).collect::<String>());
@@ -185,31 +226,48 @@ impl Session {
     }
 
     fn update_rows(&mut self, filter: &str, cols: usize, row_height: f32) -> &Rows {
-        let stale = self.rows.as_ref().is_none_or(|r| {
-            r.filter != filter || r.cols != cols || r.row_height != row_height || r.dropped != self.dropped
-        });
+        let stale =
+            self.rows.as_ref().is_none_or(|r| r.filter != filter || r.cols != cols || r.row_height != row_height);
         if stale {
+            let mut tops = VecDeque::new();
+            tops.push_back(0.0);
             self.rows = Some(Rows {
                 filter: filter.to_string(),
                 cols,
                 row_height,
-                dropped: self.dropped,
-                scanned: 0,
-                lines: Vec::new(),
-                tops: vec![0.0],
+                scanned: self.dropped,
+                lines: VecDeque::new(),
+                tops,
+                top_offset: 0.0,
             });
         }
         let rows = self.rows.as_mut().unwrap();
-        for i in rows.scanned..self.lines.len() {
-            if !filter.is_empty() && !self.lines[i].1.to_lowercase().contains(filter) {
+        while rows.lines.front().is_some_and(|&abs| abs < self.dropped) {
+            rows.lines.pop_front();
+            rows.tops.pop_front();
+        }
+        rows.top_offset = *rows.tops.front().unwrap();
+        // Keep `f32` offsets small over very long streaming sessions.
+        if rows.top_offset > 1_000_000.0 {
+            let off = rows.top_offset;
+            for t in &mut rows.tops {
+                *t -= off;
+            }
+            rows.top_offset = 0.0;
+        }
+        let start = rows.scanned.max(self.dropped);
+        let end = self.dropped + self.lines.len() as u64;
+        for abs in start..end {
+            let idx = (abs - self.dropped) as usize;
+            if !filter.is_empty() && !ansi::matches_filter(&self.lines[idx].1, filter) {
                 continue;
             }
-            let wrapped = (self.widths[i] as usize).div_ceil(cols).max(1);
-            let top = *rows.tops.last().unwrap();
-            rows.lines.push(i as u32);
-            rows.tops.push(top + wrapped as f32 * row_height + LINE_GAP);
+            let wrapped = (self.widths[idx] as usize).div_ceil(cols).max(1);
+            let top = *rows.tops.back().unwrap();
+            rows.lines.push_back(abs);
+            rows.tops.push_back(top + wrapped as f32 * row_height + LINE_GAP);
         }
-        rows.scanned = self.lines.len();
+        rows.scanned = end;
         rows
     }
 }
@@ -223,8 +281,10 @@ pub struct Console {
     active: HashMap<Option<String>, String>,
     filter: String,
     /// Lines for sessions that aren't open (yet).
-    pending: HashMap<String, Vec<(Stream, String)>>,
+    pending: HashMap<String, VecDeque<(Stream, String)>>,
     pending_end: HashMap<String, Status>,
+    /// Closed running log keys whose remaining events should be discarded until `End`.
+    closed: HashSet<String>,
     terminals_opened: u64,
     /// Height of the open terminal, as dragged (0: not dragged yet).
     height: f32,
@@ -301,16 +361,34 @@ impl Console {
     /// Apply a runner event. Returns the run when its history row changed.
     pub fn handle(&mut self, event: Event) -> Option<Run> {
         match event {
-            Event::Line { key, stream, line } => match self.sessions.iter_mut().find(|s| s.key == key) {
-                Some(s) => s.append([(stream, line)]),
-                None => self.pending.entry(key).or_default().push((stream, line)),
-            },
-            Event::End { key, status } => match self.sessions.iter_mut().find(|s| s.key == key) {
-                Some(s) => s.status = status,
-                None => {
-                    self.pending_end.insert(key, status);
+            Event::Line { key, stream, line } => {
+                if self.closed.contains(&key) {
+                    return None;
                 }
-            },
+                match self.sessions.iter_mut().find(|s| s.key == key) {
+                    Some(s) => s.append([(stream, line)]),
+                    None => {
+                        let buf = self.pending.entry(key).or_default();
+                        buf.push_back((stream, line));
+                        while buf.len() > MAX_LINES {
+                            buf.pop_front();
+                        }
+                    }
+                }
+            }
+            Event::End { key, status } => {
+                if self.closed.remove(&key) {
+                    self.pending.remove(&key);
+                    self.pending_end.remove(&key);
+                    return None;
+                }
+                match self.sessions.iter_mut().find(|s| s.key == key) {
+                    Some(s) => s.status = status,
+                    None => {
+                        self.pending_end.insert(key, status);
+                    }
+                }
+            }
             Event::Queued { key, queued } => {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.key == key) {
                     s.queued = queued;
@@ -319,6 +397,15 @@ impl Console {
             Event::RunUpdated(run) => return Some(run),
         }
         None
+    }
+
+    pub fn poll(&mut self) {
+        for s in &mut self.sessions {
+            s.poll();
+            if let Some(t) = &s.terminal {
+                s.status = t.status();
+            }
+        }
     }
 
     pub fn running_projects(&self) -> Vec<&str> {
@@ -334,20 +421,23 @@ impl Console {
         self.sessions.iter().any(|s| s.status == Status::Running && !s.replay)
     }
 
-    pub fn open_run_log(&mut self, run: &Run) {
+    pub fn open_run_log(&mut self, ctx: &egui::Context, run: &Run) {
         if self.focus(&runner::run_key(run.id)) {
             self.collapsed = false;
             return;
         }
-        let mut s = Session::new(
-            format!("history:{}", run.id),
-            format!("#{} {}", run.id, run.action),
-            Kind::Run,
-            Some(run.project.clone()),
-        );
+        let history_key = format!("history:{}", run.id);
+        if self.focus(&history_key) {
+            self.collapsed = false;
+            return;
+        }
+        let mut s =
+            Session::new(history_key, format!("#{} {}", run.id, run.action), Kind::Run, Some(run.project.clone()));
         s.replay = true;
         s.started_at = run.started_at;
-        s.set_lines(runner::read_log(run.id).unwrap_or_else(|e| vec![(Stream::Err, format!("{e:#}"))]));
+        s.set_lines(vec![(Stream::Info, "Loading log…".into())]);
+        let id = run.id;
+        s.load_log = Some(Task::spawn(ctx, move || runner::read_log(id)));
         s.status = match Status::from_run(&run.status) {
             Status::Running => Status::Interrupted,
             other => other,
@@ -403,11 +493,7 @@ impl Console {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, runner: &Runner, scope: Option<&str>) {
-        for s in &mut self.sessions {
-            if let Some(t) = &s.terminal {
-                s.status = t.status();
-            }
-        }
+        self.poll();
         *ui.visuals_mut() = terminal_visuals();
         let top = egui::CornerRadius { nw: RADIUS, ne: RADIUS, sw: 0, se: 0 };
         egui::Frame::new().fill(BG).corner_radius(RADIUS).show(ui, |ui| {
@@ -458,7 +544,7 @@ impl Console {
                             } else {
                                 s.title.clone()
                             };
-                            match tab(ui, &title, s.status, is_active) {
+                            match tab(ui, &title, s.status, is_active, !s.is_live_run()) {
                                 TabClick::Select => select = Some(s.key.clone()),
                                 TabClick::Close => close = Some(s.key.clone()),
                                 TabClick::None => {}
@@ -494,7 +580,7 @@ impl Console {
                 if ui.button("Copy").on_hover_text("Copy the whole output").clicked() {
                     let text = match &s.terminal {
                         Some(t) => t.text(),
-                        None => s.lines().iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"),
+                        None => s.plain_text(),
                     };
                     ui.ctx().copy_text(text);
                 }
@@ -511,11 +597,14 @@ impl Console {
             }
         }
         if let Some(key) = close {
-            if let Some(s) = self.sessions.iter().find(|s| s.key == key)
-                && s.kind == Kind::Log
-                && s.status == Status::Running
-            {
-                runner.cancel(&key);
+            if let Some(s) = self.sessions.iter().find(|s| s.key == key) {
+                if s.is_live_run() {
+                    return;
+                }
+                if s.kind == Kind::Log && s.status == Status::Running {
+                    runner.cancel(&key);
+                    self.closed.insert(key.clone());
+                }
             }
             self.sessions.retain(|s| s.key != key);
             self.active.retain(|_, k| k != &key);
@@ -558,12 +647,13 @@ impl Console {
             s.update_rows(&filter, cols, row_height);
             let s = &*s;
             let rows = s.rows.as_ref().unwrap();
-            let total = *rows.tops.last().unwrap();
+            let total = rows.total_height();
             ui.set_height(total);
             let origin = ui.max_rect().min;
             // A line's galley, and where each of its characters ended up in it.
             let galley_of = |r: usize| {
-                let (stream, line) = &s.lines[rows.lines[r] as usize];
+                let idx = (rows.lines[r] - s.dropped) as usize;
+                let (stream, line) = &s.lines[idx];
                 let (job, at) = wrap(ansi::layout(line, line_color(*stream, line), font.clone()), cols);
                 (ui.fonts_mut(|f| f.layout_job(job)), at)
             };
@@ -573,16 +663,16 @@ impl Console {
                     return None;
                 }
                 let y = (pos.y - origin.y).clamp(0.0, (total - 1.0).max(0.0));
-                let r = rows.tops.partition_point(|&t| t <= y).saturating_sub(1).min(rows.lines.len() - 1);
+                let r = rows.row_at_y(y).min(rows.lines.len() - 1);
                 let (galley, at) = galley_of(r);
-                let local = pos - (origin + egui::vec2(0.0, rows.tops[r]));
+                let local = pos - (origin + egui::vec2(0.0, rows.top(r)));
                 let col = if pos.y - origin.y >= total {
                     at.len() - 1
                 } else {
                     let g = galley.cursor_from_pos(local).index.0;
                     at.partition_point(|&a| a < g)
                 };
-                Some(Pos { line: s.dropped + rows.lines[r] as u64, col })
+                Some(Pos { line: rows.lines[r], col })
             };
 
             let visible = egui::Rect::from_min_size(origin + viewport.min.to_vec2(), viewport.size());
@@ -618,10 +708,10 @@ impl Console {
                 resp.request_focus();
             }
             let all = || {
-                let first = *rows.lines.first()?;
-                let last = *rows.lines.last()?;
-                let end = plain(&s.lines[last as usize].1).chars().count();
-                Some((Pos { line: s.dropped + first as u64, col: 0 }, Pos { line: s.dropped + last as u64, col: end }))
+                let first = *rows.lines.front()?;
+                let last = *rows.lines.back()?;
+                let end = ansi::strip(&s.lines[(last - s.dropped) as usize].1).chars().count();
+                Some((Pos { line: first, col: 0 }, Pos { line: last, col: end }))
             };
             resp.context_menu(|ui| {
                 if ui.add_enabled(selection.is_some_and(|(a, b)| a != b), egui::Button::new("Copy")).clicked() {
@@ -659,32 +749,43 @@ impl Console {
             }
 
             let sel = selection.map(|(a, b)| if a <= b { (a, b) } else { (b, a) }).filter(|(a, b)| a != b);
-            let first = rows.tops.partition_point(|&t| t <= viewport.min.y).saturating_sub(1);
+            let first = rows.row_at_y(viewport.min.y);
+            let stride = cols + 1;
             for r in first..rows.lines.len() {
-                let top = rows.tops[r];
+                let top = rows.top(r);
                 if top > viewport.max.y {
                     break;
                 }
                 let (galley, chars) = galley_of(r);
                 let at = origin + egui::vec2(0.0, top);
-                let abs = s.dropped + rows.lines[r] as u64;
+                let abs = rows.lines[r];
                 if let Some((a, b)) = sel.filter(|(a, b)| a.line <= abs && abs <= b.line) {
                     let n = chars.len() - 1;
                     let from = if abs == a.line { a.col.min(n) } else { 0 };
                     let to = if abs == b.line { b.col.min(n) } else { n };
-                    // Every cell the selected characters take, without the
-                    // breaks `wrap` put in.
-                    let text: Vec<char> = galley.text().chars().collect();
-                    for g in (chars[from]..chars[to]).filter(|&g| text[g] != '\n') {
-                        let c = galley.pos_from_cursor(egui::text::CCursor::new(g));
-                        let cell = egui::Rect::from_min_size(at + c.min.to_vec2(), egui::vec2(char_width, c.height()));
-                        ui.painter().rect_filled(cell, 0.0, SELECTION);
-                    }
-                    // A selection that goes on to the next line covers the line end too.
-                    if abs < b.line {
-                        let c = galley.pos_from_cursor(egui::text::CCursor::new(chars[n]));
-                        let cell = egui::Rect::from_min_size(at + c.min.to_vec2(), egui::vec2(char_width, c.height()));
-                        ui.painter().rect_filled(cell, 0.0, SELECTION);
+                    // One merged rectangle per wrapped visual row (`wrap` inserts
+                    // `\n` every `cols` cells, so each row starts at `v * stride`).
+                    let (g_start, g_end) = (chars[from], chars[to]);
+                    let trailing = abs < b.line;
+                    if g_end > g_start || trailing {
+                        let v_first = g_start / stride;
+                        let v_last = g_end / stride;
+                        for v in v_first..=v_last {
+                            let row_base = v * stride;
+                            let col_from = g_start.saturating_sub(row_base);
+                            let mut col_to = if v == v_last { g_end.saturating_sub(row_base) } else { cols };
+                            if v == v_last && trailing {
+                                col_to += 1;
+                            }
+                            if col_to > col_from {
+                                let start_pos = galley.pos_from_cursor(egui::text::CCursor::new(row_base + col_from));
+                                let span = egui::Rect::from_min_size(
+                                    at + start_pos.min.to_vec2(),
+                                    egui::vec2((col_to - col_from) as f32 * char_width, start_pos.height()),
+                                );
+                                ui.painter().rect_filled(span, 0.0, SELECTION);
+                            }
+                        }
                     }
                 }
                 ui.painter().galley(at, galley, TEXT);
@@ -770,11 +871,6 @@ fn wrap(job: egui::text::LayoutJob, cols: usize) -> (egui::text::LayoutJob, Vec<
 /// Selected output's background.
 const SELECTION: Color32 = Color32::from_rgb(0x2f, 0x45, 0x6b);
 
-/// A line's text without ANSI escapes, as laid out (what selections count in).
-fn plain(line: &str) -> String {
-    ansi::layout(line, TEXT, FontId::monospace(12.5)).text
-}
-
 /// Base color for a line: the app's own messages in blue; kamal's log levels
 /// dimmed (DEBUG), highlighted (ERROR/WARN) or plain.
 fn line_color(stream: Stream, line: &str) -> Color32 {
@@ -806,7 +902,7 @@ enum TabClick {
 }
 
 /// A tab: status dot, title and a close button inside one rounded shape.
-fn tab(ui: &mut Ui, title: &str, status: Status, active: bool) -> TabClick {
+fn tab(ui: &mut Ui, title: &str, status: Status, active: bool, closable: bool) -> TabClick {
     let mut click = TabClick::None;
     // No click handler on the whole tab: in egui the widget registered last
     // wins the hit test, so a tab-wide one would swallow the close button.
@@ -822,17 +918,29 @@ fn tab(ui: &mut Ui, title: &str, status: Status, active: bool) -> TabClick {
                 if ui.add(egui::Label::new(text).selectable(false).sense(egui::Sense::click())).clicked() {
                     click = TabClick::Select;
                 }
-                let (rect, x) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-                if x.hovered() {
+                let sense = if closable { egui::Sense::click() } else { egui::Sense::hover() };
+                let (rect, x) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), sense);
+                if closable && x.hovered() {
                     ui.painter().rect_filled(rect, CornerRadius::same(4), Color32::from_white_alpha(24));
                 }
                 let c = rect.center();
                 let d = 3.5;
-                let stroke = Stroke::new(1.3, if x.hovered() || active { TEXT } else { DIM });
+                let color = if !closable {
+                    DIM.gamma_multiply(0.4)
+                } else if x.hovered() || active {
+                    TEXT
+                } else {
+                    DIM
+                };
+                let stroke = Stroke::new(1.3, color);
                 ui.painter().line_segment([c + egui::vec2(-d, -d), c + egui::vec2(d, d)], stroke);
                 ui.painter().line_segment([c + egui::vec2(-d, d), c + egui::vec2(d, -d)], stroke);
-                if x.on_hover_text("Close").clicked() {
-                    click = TabClick::Close;
+                if closable {
+                    if x.on_hover_text("Close").clicked() {
+                        click = TabClick::Close;
+                    }
+                } else {
+                    x.on_hover_text("Cancel the run to close this tab, or minimize the terminal");
                 }
             });
         });
@@ -998,6 +1106,41 @@ mod tests {
         s.update_rows("", 80, 16.0);
         let last = MAX_LINES as u64;
         assert_eq!(s.selected_text((Pos { line: last, col: 0 }, Pos { line: last, col: 4 })), "last");
+    }
+
+    #[test]
+    fn incremental_rows_survive_ring_buffer_drops() {
+        let mut s = session(&["a"; MAX_LINES]);
+        let h0 = s.update_rows("", 80, 16.0).total_height();
+        for i in 0..10 {
+            s.append([(Stream::Out, format!("new-{i}"))]);
+            let dropped = s.dropped;
+            let rows = s.update_rows("", 80, 16.0);
+            assert_eq!(rows.lines.len(), MAX_LINES);
+            assert_eq!(*rows.lines.front().unwrap(), dropped);
+            assert_eq!(*rows.lines.back().unwrap(), dropped + MAX_LINES as u64 - 1);
+            assert!((rows.total_height() - h0).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn filter_and_plain_copy_strip_ansi() {
+        let mut s = session(&["\x1b[32mok\x1b[0m", "line 32"]);
+        let rows = s.update_rows("32", 80, 16.0);
+        assert_eq!(rows.lines.len(), 1);
+        assert_eq!(*rows.lines.front().unwrap(), 1);
+        assert_eq!(s.plain_text(), "ok\nline 32");
+    }
+
+    #[test]
+    fn closed_log_session_discards_late_events() {
+        let mut c = Console::default();
+        c.closed.insert("log:1".into());
+        c.handle(Event::Line { key: "log:1".into(), stream: Stream::Out, line: "late".into() });
+        assert!(c.pending.is_empty());
+        c.handle(Event::End { key: "log:1".into(), status: Status::Cancelled });
+        assert!(c.closed.is_empty());
+        assert!(c.pending_end.is_empty());
     }
 }
 

@@ -58,6 +58,9 @@ pub struct Container {
     pub state: String,
     pub status: String,
     pub created: String,
+    /// Parsed [`Self::created`] as Unix ms, cached so the UI doesn't re-parse it every frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_ms: Option<i64>,
     /// `org.opencontainers.image.version`, usually inherited from the base image.
     pub image_version: Option<String>,
     /// `org.opencontainers.image.source` (where releases are published).
@@ -70,12 +73,17 @@ pub struct Container {
     pub image_layers: Vec<String>,
 }
 
+/// Docker's `CreatedAt` (`2026-11-18 20:20:13 +0100 CET`) as Unix ms.
+pub fn parse_created_ms(created: &str) -> Option<i64> {
+    let mut parts = created.split_whitespace();
+    let stamp = format!("{} {} {}", parts.next()?, parts.next()?, parts.next()?);
+    chrono::DateTime::parse_from_str(&stamp, "%Y-%m-%d %H:%M:%S %z").ok().map(|d| d.timestamp_millis())
+}
+
 impl Container {
     /// Docker's `CreatedAt` (`2026-11-18 20:20:13 +0100 CET`) as Unix ms.
     pub fn created_ms(&self) -> Option<i64> {
-        let mut parts = self.created.split_whitespace();
-        let stamp = format!("{} {} {}", parts.next()?, parts.next()?, parts.next()?);
-        chrono::DateTime::parse_from_str(&stamp, "%Y-%m-%d %H:%M:%S %z").ok().map(|d| d.timestamp_millis())
+        self.created_ms.or_else(|| parse_created_ms(&self.created))
     }
 }
 
@@ -328,6 +336,7 @@ fn containers_inner(host: &str, ssh: &SshTarget) -> Result<Vec<Container>> {
                 image: p.image,
                 state: p.state,
                 status: p.status,
+                created_ms: parse_created_ms(&p.created_at),
                 created: p.created_at,
             }
         })
@@ -369,26 +378,33 @@ pub struct ProjectStatus {
 
 /// Commit subject and how far behind the followed branch each running
 /// version is, from the app's clone (no network).
-fn versions_of(detail: &crate::project::ProjectDetail, hosts: &[HostStatus]) -> HashMap<String, VersionInfo> {
+pub fn versions_of(detail: &crate::project::ProjectDetail, hosts: &[HostStatus]) -> HashMap<String, VersionInfo> {
     let rev = &detail.branch;
     let mirror = crate::git::mirror_dir(&detail.project.name);
-    let shas: std::collections::BTreeSet<&str> = hosts
+    let shas: Vec<&str> = hosts
         .iter()
         .flat_map(|h| &h.containers)
         .map(|c| c.version.as_str())
         .filter(|v| v.len() >= 7 && v.chars().take(7).all(|ch| ch.is_ascii_hexdigit()))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
         .collect();
-    shas.into_iter()
-        .map(|v| {
-            // The tag comes from the server: look it up as a commit id only.
-            let id = crate::git::commit_id(&mirror, v.split('_').next().unwrap_or(v));
-            let info = VersionInfo {
-                subject: id.as_deref().and_then(|id| crate::git::resolve(&mirror, id).ok()).map(|c| c.subject),
-                behind: id.as_deref().and_then(|id| crate::git::behind(&mirror, id, rev)),
-            };
-            (v.to_string(), info)
-        })
-        .collect()
+    let resolve_one = |v: &str| {
+        // The tag comes from the server: look it up as a commit id only.
+        let id = crate::git::commit_id(&mirror, v.split('_').next().unwrap_or(v));
+        let info = VersionInfo {
+            subject: id.as_deref().and_then(|id| crate::git::resolve(&mirror, id).ok()).map(|c| c.subject),
+            behind: id.as_deref().and_then(|id| crate::git::behind(&mirror, id, rev)),
+        };
+        (v.to_string(), info)
+    };
+    if shas.len() <= 1 {
+        return shas.into_iter().map(resolve_one).collect();
+    }
+    std::thread::scope(|s| {
+        let handles: Vec<_> = shas.into_iter().map(|v| s.spawn(move || resolve_one(v))).collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
 }
 
 impl ProjectStatus {
@@ -409,7 +425,13 @@ fn saved_path(project: &str) -> Option<std::path::PathBuf> {
 /// The last complete status check of a project, as saved by
 /// [`project_status`]: shown at startup without asking the servers.
 pub fn load_saved(project: &str) -> Option<ProjectStatus> {
-    serde_json::from_slice(&std::fs::read(saved_path(project)?).ok()?).ok()
+    let mut status: ProjectStatus = serde_json::from_slice(&std::fs::read(saved_path(project)?).ok()?).ok()?;
+    for c in status.hosts.iter_mut().flat_map(|h| &mut h.containers) {
+        if c.created_ms.is_none() {
+            c.created_ms = parse_created_ms(&c.created);
+        }
+    }
+    Some(status)
 }
 
 fn save(project: &str, status: &ProjectStatus) -> Result<()> {
@@ -526,6 +548,7 @@ mod tests {
                 state: String::new(),
                 status: String::new(),
                 created: created.into(),
+                created_ms: None,
                 image_version: None,
                 image_source: None,
                 image_arch: String::new(),

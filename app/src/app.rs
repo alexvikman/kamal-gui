@@ -100,6 +100,8 @@ pub struct KamalApp {
     update_check: Option<crate::task::Task<crate::update::Release>>,
     last_update_check: Option<std::time::Instant>,
     update_available: Option<crate::update::Release>,
+    /// Background project removal (deletes git mirror and worktrees off the UI thread).
+    remove_task: Option<crate::task::Task<String>>,
     /// How the sidebar orders projects, and when each was last deployed.
     sort: ProjectSort,
     last_deploy: std::collections::HashMap<String, i64>,
@@ -131,7 +133,7 @@ impl KamalApp {
         let state = load_ui_state();
         let current = state.project.filter(|n| projects.iter().any(|p| &p.name == n));
         let views = current.iter().map(|n| (n.clone(), ProjectView::new(&cc.egui_ctx, n))).collect();
-        Self {
+        let mut app = Self {
             runner,
             events,
             projects,
@@ -145,8 +147,8 @@ impl KamalApp {
             // `--settings` / `--about` open straight on that page
             // (e.g. `open -a "Kamal GUI" --args --about`).
             settings: std::env::args().find_map(|a| match a.as_str() {
-                "--settings" => Some(SettingsPage::new(SettingsTab::General)),
-                "--about" => Some(SettingsPage::new(SettingsTab::About)),
+                "--settings" => Some(SettingsPage::new(&cc.egui_ctx, SettingsTab::General)),
+                "--about" => Some(SettingsPage::new(&cc.egui_ctx, SettingsTab::About)),
                 _ => None,
             }),
             add: None,
@@ -156,16 +158,19 @@ impl KamalApp {
             update_check: None,
             last_update_check: None,
             update_available: None,
+            remove_task: None,
             quitting: false,
             sort: state.sort,
             last_deploy: kgui_core::history::History::open().and_then(|h| h.last_deploys()).unwrap_or_default(),
-        }
+        };
+        app.resort_projects();
+        app
     }
 
-    fn open_settings(&mut self, tab: SettingsTab) {
+    fn open_settings(&mut self, ctx: &egui::Context, tab: SettingsTab) {
         match &mut self.settings {
             Some(page) => page.tab = tab,
-            None => self.settings = Some(SettingsPage::new(tab)),
+            None => self.settings = Some(SettingsPage::new(ctx, tab)),
         }
     }
 
@@ -194,19 +199,26 @@ impl KamalApp {
         save_ui_state(&UiState { project: self.current.clone(), sort: self.sort });
     }
 
-    /// Projects in sidebar order: by name, or most recently deployed first
-    /// (never-deployed ones last, by name).
-    fn sorted_projects(&self) -> Vec<&Project> {
-        let mut list: Vec<&Project> = self.projects.iter().collect();
-        list.sort_by_key(|p| p.name.to_lowercase());
-        if self.sort == ProjectSort::LastDeploy {
-            list.sort_by_key(|p| std::cmp::Reverse(self.last_deploy.get(&p.name).copied()));
-        }
-        list
+    /// Keep `self.projects` in sidebar order: by name, or most recently deployed
+    /// first (never-deployed ones last, by name).
+    fn resort_projects(&mut self) {
+        self.projects.sort_by(|a, b| {
+            let by_name = || a.name.to_lowercase().cmp(&b.name.to_lowercase());
+            match self.sort {
+                ProjectSort::Name => by_name(),
+                ProjectSort::LastDeploy => self
+                    .last_deploy
+                    .get(&b.name)
+                    .copied()
+                    .cmp(&self.last_deploy.get(&a.name).copied())
+                    .then_with(by_name),
+            }
+        });
     }
 
     fn reload_projects(&mut self) {
         self.projects = project::list();
+        self.resort_projects();
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
@@ -240,13 +252,12 @@ impl KamalApp {
                 });
                 if sort != self.sort {
                     self.sort = sort;
+                    self.resort_projects();
                     self.save_ui_state();
                 }
             });
         });
 
-        let running = self.console.running_projects();
-        let running: Vec<String> = running.into_iter().map(String::from).collect();
         let q = self.query.trim().to_lowercase();
         let mut pick = None;
         // The list ends where the footer starts; its height is measured each
@@ -256,21 +267,25 @@ impl KamalApp {
         let list_height = (ui.available_height() - footer - 6.0).max(0.0);
         ScrollArea::vertical().max_height(list_height).auto_shrink([false, true]).show(ui, |ui| {
             ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                for proj in self.sorted_projects().into_iter().filter(|p| p.name.to_lowercase().contains(&q)) {
+                for proj in self.projects.iter().filter(|p| contains_lower(&p.name, &q)) {
                     let selected = self.settings.is_none() && self.current.as_deref() == Some(proj.name.as_str());
-                    let busy = running.contains(&proj.name);
+                    let active_run = self.console.running_in(&proj.name);
+                    let busy = active_run.is_some();
+                    let queued = active_run.is_some_and(|s| s.queued);
                     let deployed = self.last_deploy.get(&proj.name).copied();
                     let age = deployed.filter(|_| self.sort == ProjectSort::LastDeploy).map(theme::ago_short);
                     let r = project_row(ui, &proj.name, selected, busy, age.as_deref(), p.muted);
-                    let mut hover = proj.url.clone();
-                    if let Some(t) = deployed {
-                        hover += &format!("\nDeployed {} ({})", theme::ago(t), theme::date_time_short(t));
-                    }
-                    if busy {
-                        let queued = self.console.running_in(&proj.name).is_some_and(|s| s.queued);
-                        hover += if queued { "\nA deploy is queued" } else { "\nA run is in progress" };
-                    }
-                    if r.on_hover_text(hover).clicked() {
+                    if r.on_hover_ui(|ui| {
+                        ui.label(&proj.url);
+                        if let Some(t) = deployed {
+                            ui.label(format!("Deployed {} ({})", theme::ago(t), theme::date_time_short(t)));
+                        }
+                        if busy {
+                            ui.label(if queued { "A deploy is queued" } else { "A run is in progress" });
+                        }
+                    })
+                    .clicked()
+                    {
                         pick = Some(proj.name.clone());
                     }
                 }
@@ -287,8 +302,13 @@ impl KamalApp {
             if let Some(r) = self.update_available.clone().filter(|r| r.is_newer()) {
                 ui.horizontal(|ui| {
                     let label = RichText::new("Update available").color(theme::ACCENT);
-                    if theme::quiet_rich(ui, label).on_hover_text(format!("{} is out", r.title)).clicked() {
-                        self.open_settings(SettingsTab::About);
+                    if theme::quiet_rich(ui, label)
+                        .on_hover_ui(|ui| {
+                            ui.label(format!("{} is out", r.title));
+                        })
+                        .clicked()
+                    {
+                        self.open_settings(&ctx, SettingsTab::About);
                     }
                 });
             }
@@ -299,7 +319,7 @@ impl KamalApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let color = if self.settings.is_some() { theme::TEXT } else { p.muted };
                     if theme::quiet_rich(ui, RichText::new("Settings").color(color)).clicked() {
-                        self.open_settings(SettingsTab::General);
+                        self.open_settings(&ctx, SettingsTab::General);
                     }
                 });
             });
@@ -377,7 +397,7 @@ impl KamalApp {
             Request::Do(intent) => self.perform(ctx, intent),
             Request::Confirm(c) => self.confirm = Some(c),
             Request::Prompt(p) => self.prompt = Some(p),
-            Request::OpenRunLog(run) => self.console.open_run_log(&run),
+            Request::OpenRunLog(run) => self.console.open_run_log(ctx, &run),
             Request::FocusSession(key) => {
                 self.console.focus(&key);
                 self.console.collapsed = false;
@@ -412,11 +432,14 @@ impl KamalApp {
                 self.runner.cancel(&key);
                 Ok(())
             }
-            Intent::RemoveProject(name) => project::remove(&name).map(|()| {
-                self.views.remove(&name);
-                self.reload_projects();
-                self.select(ctx, None);
-            }),
+            Intent::RemoveProject(name) => {
+                // Deleting git clones/worktrees can take noticeable time; run it off the UI thread.
+                self.remove_task = Some(crate::task::Task::spawn(ctx, move || {
+                    project::remove(&name)?;
+                    Ok(name)
+                }));
+                Ok(())
+            }
             Intent::InstallCli { replace } => {
                 let result = kgui_core::link::install(replace);
                 if let Some(page) = &mut self.settings {
@@ -467,8 +490,8 @@ impl KamalApp {
         let mut quit = false;
         while let Ok(action) = self.menu.actions.try_recv() {
             match action {
-                MenuAction::About | MenuAction::CheckForUpdates => self.open_settings(SettingsTab::About),
-                MenuAction::Settings => self.open_settings(SettingsTab::General),
+                MenuAction::About | MenuAction::CheckForUpdates => self.open_settings(ctx, SettingsTab::About),
+                MenuAction::Settings => self.open_settings(ctx, SettingsTab::General),
                 MenuAction::AddProject => self.add = Some(AddDialog::new(ctx)),
                 MenuAction::CloseWindow | MenuAction::Quit => quit = true,
                 MenuAction::OpenGithub => ctx.open_url(egui::OpenUrl::new_tab(kgui_core::build_info::repo_url())),
@@ -567,19 +590,34 @@ impl eframe::App for KamalApp {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let mut deploys_changed = false;
+        self.runner.clear_notify();
         while let Ok(event) = self.events.try_recv() {
             if let Some(run) = self.console.handle(event) {
                 if run.action == "deploy"
                     && run.status == "ok"
                     && let Some(t) = run.finished_at
                 {
-                    note_deploy(&mut self.last_deploy, &run.project, t);
+                    deploys_changed |= note_deploy(&mut self.last_deploy, &run.project, t);
                 }
                 self.all_history.on_run_updated(&run);
                 for v in self.views.values_mut() {
                     v.on_run_updated(&ctx, &run);
                 }
             }
+        }
+        self.console.poll();
+
+        match crate::task::poll(&mut self.remove_task) {
+            Some(Ok(name)) => {
+                self.views.remove(&name);
+                self.reload_projects();
+                if self.current.as_deref() == Some(name.as_str()) {
+                    self.select(&ctx, None);
+                }
+            }
+            Some(Err(e)) => self.error = Some(e),
+            None => {}
         }
 
         if self.console.any_running() {
@@ -588,6 +626,15 @@ impl eframe::App for KamalApp {
         }
         for v in self.views.values_mut() {
             v.poll(&ctx);
+        }
+        // Status checks see deploys made outside the app too.
+        for v in self.views.values() {
+            if let Some(t) = v.last_deploy() {
+                deploys_changed |= note_deploy(&mut self.last_deploy, &v.name, t);
+            }
+        }
+        if deploys_changed && self.sort == ProjectSort::LastDeploy {
+            self.resort_projects();
         }
         let menu_quit = self.menu_actions(&ctx);
         self.poll_updates(&ctx);
@@ -609,12 +656,6 @@ impl eframe::App for KamalApp {
 
         for r in requests {
             self.handle(&ctx, r);
-        }
-        // Status checks see deploys made outside the app too.
-        for v in self.views.values() {
-            if let Some(t) = v.last_deploy() {
-                note_deploy(&mut self.last_deploy, &v.name, t);
-            }
         }
         self.dialogs(&ctx);
     }
@@ -681,7 +722,32 @@ fn project_row(
     resp
 }
 
-fn note_deploy(map: &mut std::collections::HashMap<String, i64>, project: &str, at: i64) {
-    let t = map.entry(project.to_string()).or_insert(at);
-    *t = (*t).max(at);
+fn contains_lower(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() {
+        let needle = needle_lower.as_bytes();
+        haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn note_deploy(map: &mut std::collections::HashMap<String, i64>, project: &str, at: i64) -> bool {
+    let entry = map.entry(project.to_string());
+    match entry {
+        std::collections::hash_map::Entry::Vacant(v) => {
+            v.insert(at);
+            true
+        }
+        std::collections::hash_map::Entry::Occupied(mut o) => {
+            if at > *o.get() {
+                *o.get_mut() = at;
+                true
+            } else {
+                false
+            }
+        }
+    }
 }

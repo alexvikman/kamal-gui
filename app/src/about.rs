@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 pub struct About {
     icon: Option<egui::TextureHandle>,
+    is_bundle: bool,
     check: Option<Task<Release>>,
     release: Option<Release>,
     install: Option<Task<PathBuf>>,
@@ -25,7 +26,15 @@ impl About {
                 egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
             ctx.load_texture("about-icon", image, egui::TextureOptions::LINEAR)
         });
-        let mut about = Self { icon, check: None, release: known, install: None, step: Arc::default(), error: None };
+        let mut about = Self {
+            icon,
+            is_bundle: update::current_bundle().is_some(),
+            check: None,
+            release: known,
+            install: None,
+            step: Arc::default(),
+            error: None,
+        };
         about.start_check(ctx);
         about
     }
@@ -147,7 +156,7 @@ impl About {
             ui.hyperlink_to(RichText::new("What's changed").size(12.5).color(theme::ACCENT), release.compare_url());
         });
         ui.add_space(4.0);
-        if update::current_bundle().is_none() {
+        if !self.is_bundle {
             ui.label(theme::caption(
                 "This is a development build. Download the app from the releases page to get automatic updates.",
             ));

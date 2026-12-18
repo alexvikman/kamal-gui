@@ -54,7 +54,7 @@ pub fn write_private(path: &std::path::Path, contents: &[u8]) -> std::io::Result
     written
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// 1Password account used for `op://` references (sign-in address, e.g.

@@ -7,7 +7,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Run {
@@ -33,44 +34,37 @@ pub fn log_path(id: i64) -> PathBuf {
     data_dir().join("logs").join(format!("{id}.log"))
 }
 
+static SHARED: Mutex<Option<Arc<Mutex<Connection>>>> = Mutex::new(None);
+
 pub struct History {
-    conn: Connection,
+    conn: Arc<Mutex<Connection>>,
 }
 
 impl History {
     pub fn open() -> Result<Self> {
+        let mut slot = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(conn) = slot.as_ref() {
+            return Ok(Self { conn: conn.clone() });
+        }
         let dir = crate::settings::ensure_data_dir()?;
         std::fs::create_dir_all(dir.join("logs"))?;
-        Self::open_at(&dir.join("history.sqlite"))
+        let conn = Arc::new(Mutex::new(open_connection(&dir.join("history.sqlite"))?));
+        *slot = Some(conn.clone());
+        Ok(Self { conn })
     }
 
+    #[cfg(test)]
     fn open_at(path: &std::path::Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS runs (
-               id INTEGER PRIMARY KEY AUTOINCREMENT,
-               project TEXT NOT NULL,
-               units TEXT NOT NULL,
-               action TEXT NOT NULL,
-               git_ref TEXT, sha TEXT, subject TEXT,
-               started_at INTEGER NOT NULL,
-               finished_at INTEGER,
-               status TEXT NOT NULL,
-               exit_code INTEGER
-             );
-             CREATE INDEX IF NOT EXISTS runs_project ON runs(project, id DESC);
-             CREATE TABLE IF NOT EXISTS deploys (
-               project TEXT PRIMARY KEY,
-               at INTEGER NOT NULL
-             );",
-        )?;
-        Ok(Self { conn })
+        Ok(Self { conn: Arc::new(Mutex::new(open_connection(path)?)) })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Runs left as `running` when the app quit can never finish.
     pub fn mark_interrupted(&self) -> Result<()> {
-        self.conn.execute(
+        self.lock().execute(
             "UPDATE runs SET status='interrupted', finished_at=?1 WHERE status='running'",
             params![now_ms()],
         )?;
@@ -78,15 +72,16 @@ impl History {
     }
 
     pub fn start(&self, project: &str, units: &str, action: &str) -> Result<i64> {
-        self.conn.execute(
+        let conn = self.lock();
+        conn.execute(
             "INSERT INTO runs (project, units, action, started_at, status) VALUES (?1, ?2, ?3, ?4, 'running')",
             params![project, units, action, now_ms()],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        Ok(conn.last_insert_rowid())
     }
 
     pub fn set_commit(&self, id: i64, git_ref: &str, sha: &str, subject: &str) -> Result<()> {
-        self.conn.execute(
+        self.lock().execute(
             "UPDATE runs SET git_ref=?2, sha=?3, subject=?4 WHERE id=?1",
             params![id, git_ref, sha, subject],
         )?;
@@ -94,7 +89,7 @@ impl History {
     }
 
     pub fn finish(&self, id: i64, status: &str, exit_code: Option<i32>) -> Result<()> {
-        self.conn.execute(
+        self.lock().execute(
             "UPDATE runs SET status=?2, exit_code=?3, finished_at=?4 WHERE id=?1",
             params![id, status, exit_code, now_ms()],
         )?;
@@ -104,7 +99,7 @@ impl History {
     /// A deploy seen on the servers (the newest app container's creation
     /// time), so deploys from the kamal CLI count too. Keeps the latest.
     pub fn record_deploy(&self, project: &str, at: i64) -> Result<()> {
-        self.conn.execute(
+        self.lock().execute(
             "INSERT INTO deploys (project, at) VALUES (?1, ?2)
              ON CONFLICT(project) DO UPDATE SET at = max(at, excluded.at)",
             params![project, at],
@@ -115,7 +110,8 @@ impl History {
     /// When each project was last deployed, as far as we know: from the
     /// servers, or from a successful deploy run in the app.
     pub fn last_deploys(&self) -> Result<HashMap<String, i64>> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
             "SELECT project, max(at) FROM (
                SELECT project, at FROM deploys
                UNION ALL
@@ -128,16 +124,41 @@ impl History {
     }
 
     pub fn get(&self, id: i64) -> Result<Option<Run>> {
-        Ok(self.conn.query_row(&format!("SELECT {COLS} FROM runs WHERE id=?1"), params![id], row).optional()?)
+        Ok(self.lock().query_row(&format!("SELECT {COLS} FROM runs WHERE id=?1"), params![id], row).optional()?)
     }
 
     pub fn list(&self, project: Option<&str>, limit: u32) -> Result<Vec<Run>> {
-        let mut stmt = self
-            .conn
+        let conn = self.lock();
+        let mut stmt = conn
             .prepare(&format!("SELECT {COLS} FROM runs WHERE (?1 IS NULL OR project=?1) ORDER BY id DESC LIMIT ?2"))?;
         let rows = stmt.query_map(params![project, limit], row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+fn open_connection(path: &std::path::Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE IF NOT EXISTS runs (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           project TEXT NOT NULL,
+           units TEXT NOT NULL,
+           action TEXT NOT NULL,
+           git_ref TEXT, sha TEXT, subject TEXT,
+           started_at INTEGER NOT NULL,
+           finished_at INTEGER,
+           status TEXT NOT NULL,
+           exit_code INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS runs_project ON runs(project, id DESC);
+         CREATE TABLE IF NOT EXISTS deploys (
+           project TEXT PRIMARY KEY,
+           at INTEGER NOT NULL
+         );",
+    )?;
+    Ok(conn)
 }
 
 const COLS: &str = "id, project, units, action, git_ref, sha, subject, started_at, finished_at, status, exit_code";

@@ -61,27 +61,10 @@ pub fn shell_path() -> Option<String> {
     const MARK: &str = "__KGUI_PATH__";
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     let script = format!("printf '\\n{MARK}%s{MARK}\\n' \"$PATH\"");
-    let mut child = Command::new(shell)
-        .args(["-l", "-i", "-c", &script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    let mut cmd = Command::new(shell);
+    cmd.args(["-l", "-i", "-c", &script]);
+    let out = output_within(&mut cmd, Duration::from_secs(5)).ok()?;
+    let out = String::from_utf8_lossy(&out.stdout);
     let start = out.find(MARK)? + MARK.len();
     let end = start + out[start..].find(MARK)?;
     Some(out[start..end].to_string())
@@ -294,6 +277,13 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         let out = run_within(Command::new("sh").args(["-c", "echo hi"]), Duration::from_secs(5)).unwrap();
         assert_eq!(out, "hi");
+        // Output larger than the OS pipe buffer (~64 KB) must drain without deadlocking.
+        let big = output_within(
+            Command::new("sh").args(["-c", "head -c 131072 /dev/zero | tr '\\0' x"]),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(big.stdout.len(), 131072);
     }
 
     #[test]

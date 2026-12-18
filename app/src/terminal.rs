@@ -14,6 +14,7 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -23,7 +24,7 @@ const SELECTION: Color32 = Color32::from_rgba_premultiplied(0x2f, 0x45, 0x6b, 0x
 
 struct Pty {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    input: mpsc::Sender<Vec<u8>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
 }
 
@@ -136,8 +137,8 @@ impl Terminal {
     }
 
     fn send(&mut self, bytes: &[u8]) {
-        if let Some(pty) = self.shared.pty.lock().unwrap().as_mut() {
-            let _ = pty.writer.write_all(bytes).and_then(|()| pty.writer.flush());
+        if let Some(pty) = self.shared.pty.lock().unwrap().as_ref() {
+            let _ = pty.input.send(bytes.to_vec());
         }
     }
 
@@ -219,7 +220,7 @@ impl Terminal {
             ClearSelection,
         }
         let mut pick = None;
-        let has_selection = self.selected_text().is_some();
+        let has_selection = self.has_selection();
         let running = self.status() == Status::Running;
         resp.context_menu(|ui| {
             let ctx = ui.ctx().clone();
@@ -304,6 +305,10 @@ impl Terminal {
         }
     }
 
+    fn has_selection(&self) -> bool {
+        self.selection.is_some_and(|(a, b)| a != b)
+    }
+
     fn selected_text(&self) -> Option<String> {
         let (a, b) = self.selection?;
         let (start, end) = if (a.row, a.col) <= (b.row, b.col) { (a, b) } else { (b, a) };
@@ -326,12 +331,18 @@ impl Terminal {
                 vec2(n as f32 * cell_w, row_h),
             )
         };
-        let selected = self.selection.map(|(a, b)| if (a.row, a.col) <= (b.row, b.col) { (a, b) } else { (b, a) });
-        let is_selected = |row: u16, col: u16| {
-            selected.is_some_and(|(s, e)| (row, col) >= (s.row, s.col) && (row, col) < (e.row, e.col))
-        };
+        let selected = self
+            .selection
+            .map(|(a, b)| if (a.row, a.col) <= (b.row, b.col) { (a, b) } else { (b, a) })
+            .filter(|(s, e)| s != e);
 
         for row in 0..rows {
+            let (sel_from, sel_to) = match selected {
+                Some((s, e)) if row >= s.row && row <= e.row => {
+                    (if row == s.row { s.col } else { 0 }, if row == e.row { e.col } else { cols })
+                }
+                _ => (0, 0),
+            };
             let mut col = 0;
             while col < cols {
                 let Some(cell) = screen.cell(row, col) else { break };
@@ -358,10 +369,10 @@ impl Terminal {
                 if bg != BG {
                     painter.rect_filled(cell_rect(row, start, col - start), CornerRadius::ZERO, bg);
                 }
-                for c in start..col {
-                    if is_selected(row, c) {
-                        painter.rect_filled(cell_rect(row, c, 1), CornerRadius::ZERO, SELECTION);
-                    }
+                let a = start.max(sel_from);
+                let b = col.min(sel_to);
+                if a < b {
+                    painter.rect_filled(cell_rect(row, a, b - a), CornerRadius::ZERO, SELECTION);
                 }
                 if !text.trim().is_empty() {
                     let at = cell_rect(row, start, 1).min;
@@ -427,8 +438,18 @@ fn run(s: &Shared, ctx: &egui::Context, spec: CommandSpec) -> anyhow::Result<Sta
         .map_err(|e| anyhow::anyhow!("could not start {}: {e}", spec.program.display()))?;
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let writer = pair.master.take_writer().map_err(|e| anyhow::anyhow!("{e}"))?;
-    *s.pty.lock().unwrap() = Some(Pty { master: pair.master, writer, killer: child.clone_killer() });
+    let mut writer = pair.master.take_writer().map_err(|e| anyhow::anyhow!("{e}"))?;
+    // Dedicated writer thread so a large paste into a stalled remote process
+    // can never block the UI thread on a full PTY buffer.
+    let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        while let Ok(bytes) = input_rx.recv() {
+            if writer.write_all(&bytes).and_then(|()| writer.flush()).is_err() {
+                break;
+            }
+        }
+    });
+    *s.pty.lock().unwrap() = Some(Pty { master: pair.master, input: input_tx, killer: child.clone_killer() });
     if s.stopped.load(Ordering::SeqCst) {
         let _ = child.kill();
     }
@@ -500,17 +521,7 @@ fn color(c: vt100::Color, default: Color32) -> Color32 {
     match c {
         vt100::Color::Default => default,
         vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
-        vt100::Color::Idx(i @ 0..8) => ansi::COLORS[i as usize],
-        vt100::Color::Idx(i @ 8..16) => ansi::BRIGHT[i as usize - 8],
-        vt100::Color::Idx(i @ 16..232) => {
-            let i = i - 16;
-            let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
-            Color32::from_rgb(level(i / 36), level((i / 6) % 6), level(i % 6))
-        }
-        vt100::Color::Idx(i) => {
-            let v = 8 + (i - 232) * 10;
-            Color32::from_rgb(v, v, v)
-        }
+        vt100::Color::Idx(i) => ansi::color_256(i),
     }
 }
 

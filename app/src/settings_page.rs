@@ -33,8 +33,8 @@ pub enum PageResult {
 }
 
 impl SettingsPage {
-    pub fn new(tab: SettingsTab) -> Self {
-        Self { tab, general: GeneralForm::load(), cli: CliTool::default(), about: None }
+    pub fn new(ctx: &egui::Context, tab: SettingsTab) -> Self {
+        Self { tab, general: GeneralForm::load(ctx), cli: CliTool::default(), about: None }
     }
 
     /// Newest release the About tab has seen, for the sidebar notice.
@@ -80,20 +80,23 @@ struct GeneralForm {
     saved: Settings,
     edit: Settings,
     kamal_path: String,
-    detected: String,
+    detected: Option<String>,
+    detect_task: Option<Task<String>>,
     error: Option<String>,
     just_saved: bool,
 }
 
 impl GeneralForm {
-    fn load() -> Self {
+    fn load(ctx: &egui::Context) -> Self {
         let saved = Settings::load();
-        let detected = kamal::binary(&Settings { kamal_path: None, ..saved.clone() }).display().to_string();
+        let probe = Settings { kamal_path: None, ..saved.clone() };
+        let detect_task = Some(Task::spawn(ctx, move || Ok(kamal::binary(&probe).display().to_string())));
         Self {
             kamal_path: saved.kamal_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             edit: saved.clone(),
             saved,
-            detected,
+            detected: None,
+            detect_task,
             error: None,
             just_saved: false,
         }
@@ -105,6 +108,9 @@ impl GeneralForm {
     }
 
     fn ui(&mut self, ui: &mut Ui, cli: &mut CliTool, requests: &mut Vec<Request>) {
+        if let Some(Ok(path)) = task::poll(&mut self.detect_task) {
+            self.detected = Some(path);
+        }
         let p = theme::palette(ui);
         let field = |ui: &mut Ui, title: &str, help: &str, add: &mut dyn FnMut(&mut Ui)| {
             ui.label(RichText::new(title).family(theme::medium()));
@@ -135,7 +141,10 @@ impl GeneralForm {
         ui.label(theme::title("Tools", 15.0));
         ui.add_space(6.0);
         theme::card(ui, |ui| {
-            let detected = self.detected.clone();
+            let hint = match &self.detected {
+                Some(path) => format!("Auto-detected: {path}"),
+                None => "Detecting kamal…".into(),
+            };
             field(
                 ui,
                 "Path to kamal",
@@ -143,7 +152,7 @@ impl GeneralForm {
                 &mut |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.kamal_path)
-                            .hint_text(format!("Auto-detected: {detected}"))
+                            .hint_text(hint.clone())
                             .font(egui::TextStyle::Monospace)
                             .desired_width(f32::INFINITY),
                     );
@@ -181,7 +190,7 @@ impl GeneralForm {
 
         ui.add_space(18.0);
         let current = self.current();
-        let dirty = serde_json::to_string(&current).ok() != serde_json::to_string(&self.saved).ok();
+        let dirty = current != self.saved;
         if dirty {
             self.just_saved = false;
         }
@@ -197,7 +206,7 @@ impl GeneralForm {
                 }
             }
             if dirty && theme::quiet(ui, "Revert").clicked() {
-                *self = Self::load();
+                *self = Self::load(ui.ctx());
             }
             if self.just_saved {
                 ui.label(RichText::new("Saved").color(p.ok));
