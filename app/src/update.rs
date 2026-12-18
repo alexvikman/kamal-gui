@@ -7,9 +7,10 @@
 
 use anyhow::{Context, Result, bail};
 use kgui_core::build_info;
-use kgui_core::env::{command, run};
+use kgui_core::env::{command, run, run_within};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const BUNDLE_ID: &str = "io.github.alexvikman.kamal-gui";
 const ZIP_ASSET: &str = "KamalGUI-nightly-macos-universal.zip";
@@ -124,15 +125,18 @@ fn check_not_older(new: &str, installed: &str) -> Result<()> {
 /// The newest nightly release (public API, no login needed).
 pub fn check() -> Result<Release> {
     let url = format!("https://api.github.com/repos/{}/releases/tags/nightly", build_info::REPO);
-    let json = run(curl().args([
-        "--max-time",
-        "20",
-        "-H",
-        "Accept: application/vnd.github+json",
-        "-H",
-        "User-Agent: kamal-gui",
-        &url,
-    ]))
+    let json = run_within(
+        curl().args([
+            "--max-time",
+            "20",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: kamal-gui",
+            &url,
+        ]),
+        Duration::from_secs(25),
+    )
     .map_err(|e| {
         let msg = format!("{e:#}");
         if msg.contains("404") {

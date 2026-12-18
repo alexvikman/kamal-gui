@@ -241,12 +241,69 @@ pub fn authorize(hosts: &[(String, SshTarget)]) -> Vec<(String, String)> {
 /// Short and in /tmp, as socket paths are limited to ~104 bytes; private to
 /// the user, and refused if anything about it looks off.
 fn control_dir() -> Option<std::path::PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-    let uid = std::fs::metadata(dirs::home_dir()?).ok()?.uid();
-    let dir = std::path::PathBuf::from(format!("/tmp/kgui-ssh-{uid}"));
+    use std::os::unix::fs::DirBuilderExt;
+    let (dir, uid) = control_dir_path()?;
     let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
-    let meta = std::fs::symlink_metadata(&dir).ok()?;
-    (meta.is_dir() && meta.uid() == uid && meta.permissions().mode() & 0o077 == 0).then_some(dir)
+    is_valid_control_dir(&dir, uid).then_some(dir)
+}
+
+fn existing_control_dir() -> Option<std::path::PathBuf> {
+    let (dir, uid) = control_dir_path()?;
+    is_valid_control_dir(&dir, uid).then_some(dir)
+}
+
+fn control_dir_path() -> Option<(std::path::PathBuf, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata(dirs::home_dir()?).ok()?.uid();
+    Some((std::path::PathBuf::from(format!("/tmp/kgui-ssh-{uid}")), uid))
+}
+
+fn is_valid_control_dir(dir: &std::path::Path, uid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return false };
+    meta.is_dir() && meta.uid() == uid && meta.permissions().mode() & 0o077 == 0
+}
+
+/// Ask every persisted SSH ControlMaster opened by status checks to exit now,
+/// instead of lingering in the background for `ControlPersist` seconds after
+/// the app closes.
+pub fn close_control_masters() {
+    let Some(dir) = existing_control_dir() else { return };
+    close_control_masters_in(&dir);
+}
+
+fn close_control_masters_in(dir: &std::path::Path) {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let sockets: Vec<std::path::PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_socket()))
+        .map(|e| e.path())
+        .collect();
+    if sockets.is_empty() {
+        return;
+    }
+    let ssh_bin = if std::path::Path::new("/usr/bin/ssh").exists() { "/usr/bin/ssh" } else { "ssh" };
+    std::thread::scope(|s| {
+        for sock in &sockets {
+            s.spawn(move || {
+                let mut cmd = std::process::Command::new(ssh_bin);
+                cmd.args(["-F", "/dev/null", "-S"]).arg(sock).args(["-O", "exit", "--", "_"]);
+                let ok = crate::env::output_within_cleanup(&mut cmd, Duration::from_secs(2))
+                    .is_ok_and(|out| out.status.success());
+                if ok {
+                    // Wait briefly for the mux master to unlink the socket and finish exiting.
+                    let deadline = Instant::now() + Duration::from_millis(150);
+                    while sock.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                } else {
+                    // Stale socket with no listening master; clean it up.
+                    let _ = std::fs::remove_file(sock);
+                }
+            });
+        }
+    });
 }
 
 /// The shell command run on a server for its status.
@@ -637,5 +694,26 @@ esac
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(&args[args.len() - 2..], ["--", "10.0.0.1"]);
+    }
+
+    #[test]
+    fn close_control_masters_cleans_stale_sockets_and_keeps_regular_files() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("kgui-ssh-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join("stale-sock");
+        let keep = dir.join("note.txt");
+        // Bind and immediately drop so the socket file exists with no listener.
+        let listener = UnixListener::bind(&stale).unwrap();
+        drop(listener);
+        std::fs::write(&keep, "keep").unwrap();
+        assert!(stale.exists());
+
+        close_control_masters_in(&dir);
+
+        assert!(!stale.exists(), "stale socket should be removed");
+        assert!(keep.exists(), "non-socket files must be left alone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

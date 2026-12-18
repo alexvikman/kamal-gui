@@ -26,6 +26,7 @@ struct Pty {
     master: Box<dyn MasterPty + Send>,
     input: mpsc::Sender<Vec<u8>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+    pid: Option<u32>,
 }
 
 struct Shared {
@@ -98,6 +99,9 @@ impl Terminal {
         self.shared.stopped.store(true, Ordering::SeqCst);
         if let Some(pty) = self.shared.pty.lock().unwrap().as_mut() {
             let _ = pty.killer.kill();
+            if let Some(pid) = pty.pid {
+                kgui_core::env::signal_group(pid, "-HUP");
+            }
         }
     }
 
@@ -418,7 +422,7 @@ impl Drop for Terminal {
 /// Spawn the command in a pseudoterminal and pump its output into the parser
 /// until it exits.
 fn run(s: &Shared, ctx: &egui::Context, spec: CommandSpec) -> anyhow::Result<Status> {
-    if s.stopped.load(Ordering::SeqCst) {
+    if s.stopped.load(Ordering::SeqCst) || kgui_core::env::is_shutting_down() {
         return Ok(Status::Cancelled);
     }
     s.print(ctx, &format!("\x1b[2m{}\x1b[0m\n\n", spec.summary));
@@ -436,7 +440,17 @@ fn run(s: &Shared, ctx: &egui::Context, spec: CommandSpec) -> anyhow::Result<Sta
         .slave
         .spawn_command(cmd)
         .map_err(|e| anyhow::anyhow!("could not start {}: {e}", spec.program.display()))?;
+    let pid = child.process_id();
+    let _group = pid.map(kgui_core::env::ProcessGroupGuard::track);
     drop(pair.slave);
+    if kgui_core::env::is_shutting_down() {
+        let _ = child.kill();
+        if let Some(pid) = pid {
+            kgui_core::env::signal_group(pid, "-KILL");
+        }
+        let _ = child.wait();
+        return Ok(Status::Cancelled);
+    }
     let mut reader = pair.master.try_clone_reader().map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut writer = pair.master.take_writer().map_err(|e| anyhow::anyhow!("{e}"))?;
     // Dedicated writer thread so a large paste into a stalled remote process
@@ -449,9 +463,12 @@ fn run(s: &Shared, ctx: &egui::Context, spec: CommandSpec) -> anyhow::Result<Sta
             }
         }
     });
-    *s.pty.lock().unwrap() = Some(Pty { master: pair.master, input: input_tx, killer: child.clone_killer() });
+    *s.pty.lock().unwrap() = Some(Pty { master: pair.master, input: input_tx, killer: child.clone_killer(), pid });
     if s.stopped.load(Ordering::SeqCst) {
         let _ = child.kill();
+        if let Some(pid) = pid {
+            kgui_core::env::signal_group(pid, "-HUP");
+        }
     }
 
     let mut buf = [0u8; 16 * 1024];

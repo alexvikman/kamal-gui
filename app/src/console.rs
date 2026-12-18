@@ -421,6 +421,15 @@ impl Console {
         self.sessions.iter().any(|s| s.status == Status::Running && !s.replay)
     }
 
+    /// Stop all interactive terminal sessions (called when the app exits).
+    pub fn stop_all(&mut self) {
+        for s in &mut self.sessions {
+            if let Some(t) = s.terminal.take() {
+                t.stop();
+            }
+        }
+    }
+
     pub fn open_run_log(&mut self, ctx: &egui::Context, run: &Run) {
         if self.focus(&runner::run_key(run.id)) {
             self.collapsed = false;

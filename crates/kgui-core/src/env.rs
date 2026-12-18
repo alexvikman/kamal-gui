@@ -10,7 +10,8 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static LOGIN_PATH: OnceLock<String> = OnceLock::new();
@@ -80,6 +81,76 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
 
 /// `kill` by its full path, so stopping a run doesn't depend on PATH.
 pub const KILL: &str = "/bin/kill";
+
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static ACTIVE_GROUPS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// True once [`shutdown`] has been called; background helpers should avoid
+/// spawning new child processes after this point.
+pub fn is_shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::SeqCst)
+}
+
+/// Registers a child process group (`pgid == pid`, started with
+/// `process_group(0)` or `setsid`) so [`shutdown`] can stop it on app exit.
+/// Unregisters automatically on drop.
+pub struct ProcessGroupGuard(u32);
+
+impl ProcessGroupGuard {
+    pub fn track(pgid: u32) -> Self {
+        if pgid != 0 {
+            ACTIVE_GROUPS.lock().unwrap_or_else(|e| e.into_inner()).insert(pgid);
+        }
+        Self(pgid)
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            ACTIVE_GROUPS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+}
+
+/// Send a signal (`-TERM`, `-KILL`, `-HUP`, `-0`, …) to a process group.
+/// Returns true if `/bin/kill` succeeded (for `-0`, that means at least one
+/// process in the group is still alive).
+pub fn signal_group(pgid: u32, signal: &str) -> bool {
+    if pgid == 0 {
+        return false;
+    }
+    Command::new(KILL)
+        .args([signal, "--", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Stop the given process groups: send SIGTERM first, wait up to `grace` for
+/// them to exit, then SIGKILL any stragglers.
+pub fn kill_groups(pgids: &[u32], grace: Duration) {
+    let mut alive: Vec<u32> = pgids.iter().copied().filter(|&pgid| signal_group(pgid, "-TERM")).collect();
+    let deadline = Instant::now() + grace;
+    while !alive.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        alive.retain(|&pgid| signal_group(pgid, "-0"));
+    }
+    for pgid in alive {
+        signal_group(pgid, "-KILL");
+    }
+}
+
+/// Mark the app as shutting down and stop every tracked child process group
+/// (status checks, git fetches, log streams, interactive terminals) so none
+/// outlive the app in the background.
+pub fn shutdown() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    let pgids: Vec<u32> = ACTIVE_GROUPS.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+    kill_groups(&pgids, Duration::from_millis(200));
+}
 
 static SSH_APPROVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SSH_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -203,7 +274,19 @@ impl std::error::Error for TimedOut {}
 /// everything it started (ssh under git, say) run in their own process group,
 /// which is killed. The error is then a [`TimedOut`].
 pub fn output_within(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output> {
+    output_within_inner(cmd, timeout, true)
+}
+
+/// Run a short cleanup command with a timeout even after [`shutdown`] has run.
+pub(crate) fn output_within_cleanup(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output> {
+    output_within_inner(cmd, timeout, false)
+}
+
+fn output_within_inner(cmd: &mut Command, timeout: Duration, track: bool) -> Result<std::process::Output> {
     use std::os::unix::process::CommandExt;
+    if track && is_shutting_down() {
+        bail!("app is shutting down");
+    }
     let desc = describe(cmd);
     let mut child = cmd
         .stdin(Stdio::null())
@@ -212,6 +295,12 @@ pub fn output_within(cmd: &mut Command, timeout: Duration) -> Result<std::proces
         .process_group(0)
         .spawn()
         .with_context(|| format!("could not start `{desc}`"))?;
+    let _group = track.then(|| ProcessGroupGuard::track(child.id()));
+    if track && is_shutting_down() {
+        signal_group(child.id(), "-KILL");
+        let _ = child.wait();
+        bail!("app is shutting down");
+    }
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -229,7 +318,7 @@ pub fn output_within(cmd: &mut Command, timeout: Duration) -> Result<std::proces
             break status;
         }
         if Instant::now() >= deadline {
-            let _ = Command::new(KILL).args(["-KILL", "--", &format!("-{}", child.id())]).status();
+            signal_group(child.id(), "-KILL");
             let _ = child.wait();
             let _ = (stdout.join(), stderr.join());
             return Err(TimedOut(timeout).into());
@@ -353,5 +442,30 @@ mod tests {
         handles.into_iter().for_each(|h| h.join().unwrap());
         assert_eq!(max_during_first.load(Ordering::SeqCst), 1);
         assert!(SSH_APPROVED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn kill_groups_stops_tracked_group_including_sigterm_ignoring_children() {
+        use std::os::unix::process::CommandExt;
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; sleep 30 & sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id();
+        let guard = ProcessGroupGuard::track(pgid);
+        assert!(ACTIVE_GROUPS.lock().unwrap().contains(&pgid));
+        // Give `sh` a moment to install its TERM trap and spawn the grandchild.
+        std::thread::sleep(Duration::from_millis(80));
+        let started = Instant::now();
+        kill_groups(&[pgid], Duration::from_millis(120));
+        let _ = child.wait();
+        assert!(!signal_group(pgid, "-0"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        drop(guard);
+        assert!(!ACTIVE_GROUPS.lock().unwrap().contains(&pgid));
     }
 }

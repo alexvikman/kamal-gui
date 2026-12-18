@@ -149,6 +149,14 @@ impl Runner {
         }
     }
 
+    /// Cancel every active run and log stream (used when the app exits).
+    pub fn cancel_all(&self) {
+        let cancels: Vec<_> = self.inner.cancels.lock().unwrap().values().cloned().collect();
+        for flag in cancels {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn project_lock(&self, name: &str) -> Arc<Mutex<()>> {
         self.inner.locks.lock().unwrap().entry(name.to_string()).or_default().clone()
     }
@@ -646,9 +654,19 @@ impl Runner {
 /// The child gets its own process group so cancelling also stops whatever it
 /// spawned (ssh, docker).
 fn run_process(out: &Arc<Output>, mut cmd: Command, cancel: &AtomicBool) -> Result<ExitStatus, RunError> {
+    if cancel.load(Ordering::SeqCst) || env::is_shutting_down() {
+        return Err(RunError::Cancelled);
+    }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     let program = cmd.get_program().to_string_lossy().into_owned();
     let mut child = cmd.spawn().map_err(|e| format!("could not start {program}: {e}"))?;
+    let pgid = child.id();
+    let _group = env::ProcessGroupGuard::track(pgid);
+    if env::is_shutting_down() {
+        env::signal_group(pgid, "-KILL");
+        let _ = child.wait();
+        return Err(RunError::Cancelled);
+    }
     let readers = [
         pump(out.clone(), child.stdout.take().unwrap(), Stream::Out),
         pump(out.clone(), child.stderr.take().unwrap(), Stream::Err),
@@ -661,13 +679,12 @@ fn run_process(out: &Arc<Output>, mut cmd: Command, cancel: &AtomicBool) -> Resu
             return Ok(status);
         }
         if cancel.load(Ordering::SeqCst) {
-            let group = format!("-{}", child.id());
-            let _ = Command::new(env::KILL).args(["-TERM", "--", &group]).status();
+            env::signal_group(pgid, "-TERM");
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
                 thread::sleep(Duration::from_millis(50));
             }
-            let _ = Command::new(env::KILL).args(["-KILL", "--", &group]).status();
+            env::signal_group(pgid, "-KILL");
             let _ = child.wait();
             join(readers);
             return Err(RunError::Cancelled);
@@ -826,5 +843,16 @@ mod tests {
         while rx.try_recv().is_ok() {}
         runner.send(Event::End { key: "k".into(), status: Status::Ok });
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn cancel_all_stops_all_registered_sessions() {
+        let (tx, _rx) = mpsc::channel();
+        let runner = Runner::new(tx, Arc::new(|| {}));
+        let a = runner.register("run:1");
+        let b = runner.register("log:1");
+        runner.cancel_all();
+        assert!(a.load(Ordering::SeqCst));
+        assert!(b.load(Ordering::SeqCst));
     }
 }

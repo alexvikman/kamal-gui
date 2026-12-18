@@ -588,6 +588,15 @@ impl eframe::App for KamalApp {
         false
     }
 
+    /// Clean up every background child process and persisted SSH control master
+    /// so closing the app never leaves helpers running in the background.
+    fn on_exit(&mut self) {
+        self.console.stop_all();
+        self.runner.cancel_all();
+        kgui_core::env::shutdown();
+        kgui_core::status::close_control_masters();
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut deploys_changed = false;
