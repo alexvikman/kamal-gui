@@ -1,5 +1,5 @@
 //! Self-update from GitHub Releases with separate Stable (`vX.Y.Z`) and
-//! Nightly (`nightly`) channels.
+//! Nightly (`nightly-YYYYMMDD-HHMMSS-<sha>`) channels.
 //!
 //! Check: fetch recent GitHub Releases and pick the best candidate for the
 //! chosen channel without ever comparing `published_at` across channels.
@@ -97,11 +97,11 @@ pub struct Release {
 
 impl Release {
     pub fn is_nightly(&self) -> bool {
-        self.tag_name == "nightly"
+        self.tag_name == "nightly" || self.tag_name.starts_with("nightly-")
     }
 
     pub fn nightly_short_sha(&self) -> Option<String> {
-        short_sha(&self.target_commitish)
+        parse_nightly_tag(&self.tag_name, &self.target_commitish).map(|(_, sha)| sha)
     }
 
     /// Version token used in asset filenames: `"nightly"` or `"0.1.0"`.
@@ -110,7 +110,17 @@ impl Release {
     }
 
     pub fn zip_asset_name(&self) -> String {
-        format!("KamalGUI-{}-macos-universal.zip", self.asset_version())
+        if self.is_nightly() {
+            if self.tag_name == "nightly" {
+                "KamalGUI-nightly-macos-universal.zip".to_string()
+            } else if let Some(short) = self.nightly_short_sha() {
+                format!("KamalGUI-nightly-{short}-macos-universal.zip")
+            } else {
+                "KamalGUI-nightly-macos-universal.zip".to_string()
+            }
+        } else {
+            format!("KamalGUI-{}-macos-universal.zip", self.asset_version())
+        }
     }
 
     pub fn display_title(&self) -> String {
@@ -157,12 +167,9 @@ impl Release {
             UpdateChannel::Nightly => {
                 if self.is_nightly() {
                     match (self.nightly_short_sha(), running_short) {
-                        (Some(_), Some(_)) => {
-                            !commits_match(&self.target_commitish, running_nightly_commit.unwrap_or_default())
-                        }
+                        (Some(avail), Some(running)) => avail != running,
                         (Some(_), None) => true,
-                        (None, None) => true,
-                        (None, Some(_)) => false,
+                        (None, _) => false,
                     }
                 } else {
                     if self.prerelease || parse_semver_tag(&self.tag_name).is_none() {
@@ -265,6 +272,27 @@ fn commits_match(a: &str, b: &str) -> bool {
     a[..prefix] == b[..prefix]
 }
 
+/// Parse an immutable nightly tag (`nightly-YYYYMMDD-HHMMSS-<sha>`) or legacy `nightly` tag
+/// into a deterministic lexicographical sort key and 7-char lowercase commit SHA.
+pub fn parse_nightly_tag(tag: &str, target_commitish: &str) -> Option<(String, String)> {
+    if tag == "nightly" {
+        return Some(("0".to_string(), short_sha(target_commitish)?));
+    }
+    let rest = tag.strip_prefix("nightly-")?;
+    let parts: Vec<&str> = rest.split('-').collect();
+    if parts.len() == 3
+        && parts[0].len() == 8
+        && parts[0].bytes().all(|b| b.is_ascii_digit())
+        && parts[1].len() == 6
+        && parts[1].bytes().all(|b| b.is_ascii_digit())
+        && let Some(commit) = short_sha(parts[2])
+    {
+        Some((format!("1-{}-{}", parts[0], parts[1]), commit))
+    } else {
+        None
+    }
+}
+
 /// Parse a `vX.Y.Z` tag into `"X.Y.Z"`.
 pub fn parse_semver_tag(tag: &str) -> Option<&str> {
     let ver = tag.strip_prefix('v')?;
@@ -327,9 +355,10 @@ fn parse_releases(json: &str) -> Result<Vec<Release>> {
 /// Channels are strictly separated and never compared by `published_at`:
 /// - `Stable` chooses only the highest semver among published, non-draft,
 ///   non-prerelease `vX.Y.Z` tags.
-/// - `Nightly` always chooses the rolling `nightly` release (if present and
-///   non-draft), falling back to the latest `Stable` release only if no
-///   `nightly` release exists yet.
+/// - `Nightly` always chooses the newest published nightly pre-release (ordered
+///   deterministically by its embedded tag timestamp, never `published_at`),
+///   falling back to the latest `Stable` release only if no published nightly
+///   release exists at all.
 pub fn select_release_for_channel(releases: &[Release], channel: UpdateChannel) -> Option<Release> {
     let stable = releases
         .iter()
@@ -341,8 +370,16 @@ pub fn select_release_for_channel(releases: &[Release], channel: UpdateChannel) 
         return stable;
     }
 
-    let nightly = releases.iter().find(|r| !r.draft && r.is_nightly()).cloned();
-    nightly.or(stable)
+    let nightly_releases: Vec<&Release> = releases.iter().filter(|r| !r.draft && r.is_nightly()).collect();
+    if !nightly_releases.is_empty() {
+        return nightly_releases
+            .into_iter()
+            .filter_map(|r| parse_nightly_tag(&r.tag_name, &r.target_commitish).map(|(order, _)| (order, r)))
+            .max_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, r)| r.clone());
+    }
+
+    stable
 }
 
 /// A macOS system tool by absolute path, so the updater doesn't depend on
@@ -361,6 +398,22 @@ fn curl() -> std::process::Command {
 /// `0.1.0-nightly.42` → 42 (the CI run that built it). None for stable/dev builds.
 fn nightly_number(version: &str) -> Option<u64> {
     version.rsplit_once("-nightly.")?.1.parse().ok()
+}
+
+/// Verify that an unpacked nightly bundle's `KguiNightlyCommit` matches the release's commit.
+fn check_install_nightly_commit(release: &Release, plist_commit: Option<&str>) -> Result<()> {
+    if !release.is_nightly() {
+        return Ok(());
+    }
+    let expected = release.nightly_short_sha().context("nightly release has no valid commit SHA")?;
+    match plist_commit.and_then(short_sha) {
+        Some(actual) if actual == expected => Ok(()),
+        Some(actual) => {
+            bail!("downloaded nightly bundle commit ({actual}) does not match release commit ({expected})")
+        }
+        None if release.tag_name == "nightly" => Ok(()),
+        None => bail!("downloaded nightly bundle is missing KguiNightlyCommit"),
+    }
 }
 
 /// Prevent same-channel downgrades while allowing explicit channel switches
@@ -631,6 +684,9 @@ fn install_in(release: &Release, bundle: &Path, work: &Path, step: &dyn Fn(&str)
     }
     let version =
         run(command("/usr/libexec/PlistBuddy").args(["-c", "Print :CFBundleShortVersionString"]).arg(&plist))?;
+    let plist_commit =
+        run(command("/usr/libexec/PlistBuddy").args(["-c", "Print :KguiNightlyCommit"]).arg(&plist)).ok();
+    check_install_nightly_commit(release, plist_commit.as_deref().map(str::trim))?;
     check_install_version(
         release,
         version.trim(),
@@ -666,7 +722,14 @@ mod tests {
     use super::*;
 
     fn fake_release(tag: &str, commit: &str, prerelease: bool, draft: bool, published_at: &str) -> Release {
-        let ver = if tag == "nightly" { "nightly" } else { parse_semver_tag(tag).unwrap_or(tag) };
+        let zip_name = if tag == "nightly" {
+            "KamalGUI-nightly-macos-universal.zip".to_string()
+        } else if let Some((_, sha)) = parse_nightly_tag(tag, commit) {
+            format!("KamalGUI-nightly-{sha}-macos-universal.zip")
+        } else {
+            let ver = parse_semver_tag(tag).unwrap_or(tag);
+            format!("KamalGUI-{ver}-macos-universal.zip")
+        };
         let dl = format!("https://github.com/{}/releases/download/{tag}", build_info::REPO);
         Release {
             tag_name: tag.to_string(),
@@ -678,10 +741,7 @@ mod tests {
             url: format!("https://github.com/{}/releases/tag/{tag}", build_info::REPO),
             notes: None,
             assets: vec![
-                ReleaseAsset {
-                    name: format!("KamalGUI-{ver}-macos-universal.zip"),
-                    browser_download_url: format!("{dl}/KamalGUI-{ver}-macos-universal.zip"),
-                },
+                ReleaseAsset { name: zip_name.clone(), browser_download_url: format!("{dl}/{zip_name}") },
                 ReleaseAsset { name: SUMS_ASSET.to_string(), browser_download_url: format!("{dl}/{SUMS_ASSET}") },
                 ReleaseAsset { name: SIG_ASSET.to_string(), browser_download_url: format!("{dl}/{SIG_ASSET}") },
             ],
@@ -694,44 +754,86 @@ mod tests {
         let stable_020 = fake_release("v0.2.0", "main", false, false, "2026-12-21T12:00:00Z");
         let stable_draft = fake_release("v0.9.0", "main", false, true, "2026-12-22T12:00:00Z");
         let prerelease_rc = fake_release("v0.3.0", "main", true, false, "2026-12-22T12:00:00Z");
-        // Rolling nightly keeps its original published_at when updated in-place on GitHub.
-        let nightly_rolling =
-            fake_release("nightly", "8878c1501f0468e8facf14cc53a8eeb0abe00f82", true, false, "2026-12-20T10:29:58Z");
+        let nightly_legacy =
+            fake_release("nightly", "000000001f0468e8facf14cc53a8eeb0abe00f82", true, false, "2026-12-22T17:00:00Z");
+        let nightly_older = fake_release(
+            "nightly-20261219-090000-1111111",
+            "111111101f0468e8facf14cc53a8eeb0abe00f82",
+            true,
+            false,
+            "2026-12-20T19:00:00Z",
+        );
+        // Newer versioned nightly has an older published_at than both stable_020 and nightly_legacy;
+        // selection must use the deterministic tag timestamp, never published_at.
+        let nightly_newest = fake_release(
+            "nightly-20261220-120000-8878c15",
+            "8878c1501f0468e8facf14cc53a8eeb0abe00f82",
+            true,
+            false,
+            "2026-12-18T10:29:58Z",
+        );
 
-        let releases =
-            vec![stable_010.clone(), stable_020.clone(), stable_draft, prerelease_rc, nightly_rolling.clone()];
+        let releases = vec![
+            stable_010.clone(),
+            stable_020.clone(),
+            stable_draft,
+            prerelease_rc,
+            nightly_legacy,
+            nightly_older,
+            nightly_newest.clone(),
+        ];
 
         // Stable always picks the highest published, non-draft, non-prerelease semver tag.
         let picked_stable = select_release_for_channel(&releases, UpdateChannel::Stable).expect("stable");
         assert_eq!(picked_stable.tag_name, "v0.2.0");
 
-        // Nightly always picks the rolling `nightly` release even when a stable release has a newer published_at.
+        // Nightly always picks the newest versioned nightly tag even when stable or legacy nightly
+        // has a newer published_at.
         let picked_nightly = select_release_for_channel(&releases, UpdateChannel::Nightly).expect("nightly");
-        assert_eq!(picked_nightly.tag_name, "nightly");
+        assert_eq!(picked_nightly.tag_name, "nightly-20261220-120000-8878c15");
         assert_eq!(picked_nightly.nightly_short_sha().as_deref(), Some("8878c15"));
+        assert_eq!(picked_nightly.zip_asset_name(), "KamalGUI-nightly-8878c15-macos-universal.zip");
 
-        // Nightly falls back to latest stable only when no `nightly` release exists.
-        let stable_only = vec![stable_010, stable_020];
-        let fallback = select_release_for_channel(&stable_only, UpdateChannel::Nightly).expect("fallback");
+        // Nightly falls back to latest stable ONLY when no published nightly release exists
+        // (missing or draft-only).
+        let draft_nightly = fake_release(
+            "nightly-20261220-120000-deadbee",
+            "deadbeef12345678901234567890123456789012",
+            true,
+            true,
+            "2026-12-22T12:00:00Z",
+        );
+        let stable_and_draft_nightly = vec![stable_010.clone(), stable_020.clone(), draft_nightly];
+        let fallback = select_release_for_channel(&stable_and_draft_nightly, UpdateChannel::Nightly).expect("fallback");
         assert_eq!(fallback.tag_name, "v0.2.0");
 
+        // When a published nightly release exists with an unparseable tag/commit, do not silently
+        // fall back to stable.
+        let bad_nightly = fake_release("nightly-invalid", "main", true, false, "2026-12-22T12:00:00Z");
+        assert!(select_release_for_channel(&[stable_020, bad_nightly], UpdateChannel::Nightly).is_none());
+
         // Stable returns None when only nightly exists.
-        assert!(select_release_for_channel(&[nightly_rolling], UpdateChannel::Stable).is_none());
+        assert!(select_release_for_channel(&[nightly_newest], UpdateChannel::Stable).is_none());
     }
 
     #[test]
     fn stable_and_nightly_channel_switching_rules() {
         let stable_020 = fake_release("v0.2.0", "main", false, false, "2026-12-21T08:00:00Z");
         let stable_010 = fake_release("v0.1.0", "main", false, false, "2026-12-19T08:00:00Z");
-        let nightly_new =
-            fake_release("nightly", "abcdef1234567890abcdef1234567890abcdef12", true, false, "2026-12-18T09:00:00Z");
+        let nightly_new = fake_release(
+            "nightly-20261220-120000-abcdef1",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            true,
+            false,
+            "2026-12-18T09:00:00Z",
+        );
 
         // Stable user sees newer stable, not same stable, not nightly.
         assert!(stable_020.is_update_for("0.1.0", None, UpdateChannel::Stable));
         assert!(!stable_010.is_update_for("0.1.0", None, UpdateChannel::Stable));
         assert!(!nightly_new.is_update_for("0.1.0", None, UpdateChannel::Stable));
 
-        // Stable -> Nightly always offers the rolling nightly release.
+        // Stable -> Nightly always offers the newest nightly release.
         assert!(nightly_new.is_update_for("0.1.0", None, UpdateChannel::Nightly));
         assert!(nightly_new.is_update_for("0.2.0", None, UpdateChannel::Nightly));
 
@@ -751,6 +853,29 @@ mod tests {
         // Nightly -> Stable always offers latest stable even when semver matches.
         assert!(stable_010.is_update_for("0.1.0", Some("abcdef1"), UpdateChannel::Stable));
         assert!(stable_020.is_update_for("0.2.0", Some("abcdef1"), UpdateChannel::Stable));
+    }
+
+    #[test]
+    fn per_commit_archive_binding_and_plist_commit_verification() {
+        let nightly = fake_release(
+            "nightly-20261220-120000-a1b2c3d",
+            "a1b2c3d4e5f60708090a0b0c0d0e0f1011121314",
+            true,
+            false,
+            "2026-12-20T12:00:00Z",
+        );
+        // Validly formatted checksums for an older nightly commit cannot satisfy a newer nightly.
+        let older_sums = format!("{}  KamalGUI-nightly-1111111-macos-universal.zip\n", "a".repeat(64));
+        assert!(expected_digest(&older_sums, &nightly.zip_asset_name()).is_err());
+
+        let matching_sums = format!("{}  KamalGUI-nightly-a1b2c3d-macos-universal.zip\n", "b".repeat(64));
+        assert_eq!(expected_digest(&matching_sums, &nightly.zip_asset_name()).unwrap(), "b".repeat(64));
+
+        // Info.plist KguiNightlyCommit must match on versioned nightly releases.
+        assert!(check_install_nightly_commit(&nightly, Some("a1b2c3d4e5f60708090a0b0c0d0e0f1011121314")).is_ok());
+        assert!(check_install_nightly_commit(&nightly, Some("a1b2c3d")).is_ok());
+        assert!(check_install_nightly_commit(&nightly, Some("deadbee")).is_err());
+        assert!(check_install_nightly_commit(&nightly, None).is_err());
     }
 
     #[test]

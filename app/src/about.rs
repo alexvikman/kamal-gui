@@ -164,7 +164,7 @@ impl About {
         });
         ui.label(theme::caption(match self.channel {
             UpdateChannel::Stable => "Tagged releases (vX.Y.Z).",
-            UpdateChannel::Nightly => "Rolling builds from every green push to main.",
+            UpdateChannel::Nightly => "Immutable pre-releases from every green push to main.",
         }));
         ui.add_space(10.0);
 

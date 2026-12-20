@@ -34,7 +34,7 @@ Releases are published on [GitHub Releases](https://github.com/alexvikman/kamal-
 as universal macOS binaries (Apple Silicon + Intel) in two channels:
 
 - **Stable (`vX.Y.Z`)**: tagged releases published after CI verification and manual approval.
-- **Nightly (`nightly`)**: a rolling pre-release updated in-place on every push to `main` that passes CI.
+- **Nightly (`nightly-YYYYMMDD-HHMMSS-<sha>`)**: immutable pre-releases published on every push to `main` that passes CI (automatically pruning older nightlies while keeping the latest + 1 previous).
 
 Each release contains:
 
@@ -57,8 +57,9 @@ at start and every six hours ("Update available" in the sidebar). Open
 any time or install an available update:
 
 - **Stable** tracks only the highest semver published `vX.Y.Z` release.
-- **Nightly** tracks the rolling `nightly` pre-release by commit SHA (falling
-  back to the latest stable release only if no nightly exists).
+- **Nightly** tracks the newest immutable `nightly-*` pre-release by its
+  embedded timestamp and commit SHA (falling back to the latest stable release
+  only if no published nightly exists).
 - Switching between Stable and Nightly works in both directions.
 - Release notes shown in-app come only from `RELEASE_NOTES.md` after verifying
   `SHA256SUMS.sig` and its SHA-256 digest in `SHA256SUMS.txt`; everything below
