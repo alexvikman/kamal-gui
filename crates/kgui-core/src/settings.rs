@@ -54,6 +54,26 @@ pub fn write_private(path: &std::path::Path, contents: &[u8]) -> std::io::Result
     written
 }
 
+/// Release channel used by the in-app updater.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    /// Tagged semantic version releases (`vX.Y.Z`).
+    #[default]
+    Stable,
+    /// Rolling nightly builds published from `main`.
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Nightly => "Nightly",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -64,6 +84,9 @@ pub struct Settings {
     pub kamal_path: Option<PathBuf>,
     /// GitHub owner (org or user) shown first when browsing repositories.
     pub github_owner: String,
+    /// Update channel (`stable` or `nightly`). When unset, nightly builds stay
+    /// on Nightly and stable/dev builds follow Stable.
+    pub update_channel: Option<UpdateChannel>,
 }
 
 impl Settings {
@@ -73,6 +96,12 @@ impl Settings {
 
     pub fn load() -> Self {
         std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    pub fn effective_update_channel(&self) -> UpdateChannel {
+        self.update_channel.unwrap_or_else(|| {
+            if crate::build_info::is_nightly() { UpdateChannel::Nightly } else { UpdateChannel::Stable }
+        })
     }
 
     pub fn save(&self) -> Result<()> {

@@ -4,16 +4,17 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
   workflow_dispatch:
 
-# Least privilege by default; the release job asks for more on its own.
+# Least privilege by default; the nightly job asks for more on its own.
 permissions:
   contents: read
 
 # PR runs replace each other; pushes to main queue instead, so every run on
 # main finishes (and saves its build cache) and every commit gets a nightly.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -32,6 +33,7 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.workflow == 'CI' && github.ref_type != 'tag'
         with:
           # Only main writes the cache, so a PR can't poison what nightly uses.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -54,6 +56,7 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.workflow == 'CI' && github.ref_type != 'tag'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
@@ -73,6 +76,7 @@ jobs:
           toolchain: stable
       # Keeps the installed cargo-deny between runs.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.workflow == 'CI' && github.ref_type != 'tag'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Built from crates.io rather than through its action: this repository
@@ -86,24 +90,25 @@ jobs:
 
   nightly:
     name: Nightly release
-    # Only for pushes to main, and only once every check has passed.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [macos, linux-core]
+    # Only for CI runs on main, and only once every check has passed.
+    if: >-
+      github.workflow == 'CI' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+    needs: [macos, linux-core, dependencies]
     runs-on: macos-15
     permissions:
-      contents: write # publish the release
+      contents: write # publish the rolling nightly pre-release
       id-token: write # sign build provenance
       attestations: write
     concurrency:
       group: nightly
       cancel-in-progress: true
-    env:
-      # Baked into the binaries (About window, update checks, `kgui --version`) and the bundle.
-      KGUI_VERSION: 0.1.0-nightly.${{ github.run_number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -111,6 +116,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: nightly
+
+      - name: Resolve nightly version
+        run: |
+          crate_version="$(awk -F'"' '/^version *= *"/ { print $2; exit }' app/Cargo.toml)"
+          echo "KGUI_VERSION=${crate_version}-nightly.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          echo "KGUI_NIGHTLY_COMMIT=${GITHUB_SHA}" >> "$GITHUB_ENV"
 
       - name: Build universal binaries (Apple Silicon + Intel)
         run: |
@@ -128,12 +139,66 @@ jobs:
       - name: Bundle and package
         env:
           KGUI_BIN: dist/kamal-gui
+          SHA: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           ./scripts/bundle-macos.sh
           ditto -c -k --keepParent "target/release/bundle/Kamal GUI.app" dist/KamalGUI-nightly-macos-universal.zip
           tar -C dist -czf dist/kgui-nightly-macos-universal.tar.gz kgui
-          (cd dist && shasum -a 256 KamalGUI-nightly-macos-universal.zip kgui-nightly-macos-universal.tar.gz > SHA256SUMS)
-          cat dist/SHA256SUMS
+          short="${SHA::7}"
+          build_date="$(date -u +%Y-%m-%d)"
+          before="$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)"
+          {
+            echo "Automatic nightly build of \`main\` at \`${short}\` (${build_date}, run ${RUN_NUMBER}). Replaced on every push to \`main\`."
+            echo
+            if [ -n "$before" ]; then
+              echo "## Changes since ${before}"
+              echo
+              git log --no-merges --format='- %s' "${before}..HEAD" | grep -vE '^- Release [0-9]' || true
+              echo
+            fi
+            echo "---"
+            echo
+            echo "## Install"
+            echo
+            echo "1. Download \`KamalGUI-nightly-macos-universal.zip\`, unzip it, and move \`Kamal GUI.app\` to \`/Applications\`."
+            echo "2. The app is not notarized: clear the quarantine flag once with \`xattr -dr com.apple.quarantine \"/Applications/Kamal GUI.app\"\`."
+            echo "3. Already have Kamal GUI? Open **Settings → About** to switch between **Stable** and **Nightly** at any time."
+            echo "4. Standalone CLI (without the app): \`tar -xzf kgui-nightly-macos-universal.tar.gz && mv kgui ~/.local/bin/\`."
+            echo
+            echo "## Verify"
+            echo
+            echo "\`\`\`bash"
+            echo "shasum -a 256 -c --ignore-missing SHA256SUMS.txt"
+            echo "gh attestation verify KamalGUI-nightly-macos-universal.zip -R ${GITHUB_REPOSITORY}"
+            echo "\`\`\`"
+          } > dist/RELEASE_NOTES.md
+          cat dist/RELEASE_NOTES.md
+          (cd dist && shasum -a 256 KamalGUI-nightly-macos-universal.zip kgui-nightly-macos-universal.tar.gz RELEASE_NOTES.md > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Sign SHA256SUMS.txt with Ed25519 nightly key
+        env:
+          SIGNING_KEY: ${{ secrets.KGUI_NIGHTLY_SIGNING_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::KGUI_NIGHTLY_SIGNING_KEY secret is required to publish a signed nightly release"
+            exit 1
+          fi
+          umask 077
+          key="$RUNNER_TEMP/nightly-key"
+          trap 'rm -f "$key" "$RUNNER_TEMP/allowed_signers"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          rm -f dist/SHA256SUMS.sig dist/SHA256SUMS.txt.sig
+          ssh-keygen -Y sign -f "$key" -n kamal-gui-nightly dist/SHA256SUMS.txt
+          mv dist/SHA256SUMS.txt.sig dist/SHA256SUMS.sig
+          awk '/^pub const NIGHTLY_KEYS/,/\];/' app/src/update.rs \
+            | grep -o '"ssh-ed25519 [^"]*"' | tr -d '"' \
+            | awk '{ print "kamal-gui-nightly namespaces=\"kamal-gui-nightly\" " $1 " " $2 }' \
+            > "$RUNNER_TEMP/allowed_signers"
+          test -s "$RUNNER_TEMP/allowed_signers"
+          ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I kamal-gui-nightly \
+            -n kamal-gui-nightly -s dist/SHA256SUMS.sig < dist/SHA256SUMS.txt
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -142,36 +207,46 @@ jobs:
             dist/KamalGUI-nightly-macos-universal.zip
             dist/kgui-nightly-macos-universal.tar.gz
 
-      - name: Publish rolling "nightly" release
+      - name: Publish rolling nightly pre-release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
-          RUN_NUMBER: ${{ github.run_number }}
         run: |
           short="${SHA::7}"
-          cat > notes.md <<NOTES
-          Automatic build of \`main\` at ${short} (run ${RUN_NUMBER}). Replaced on every push.
-
-          **Kamal GUI.app** (universal: Apple Silicon + Intel): unzip and move to /Applications.
-          The app is not notarized, so remove the quarantine flag once:
-
-          \`\`\`
-          xattr -dr com.apple.quarantine "/Applications/Kamal GUI.app"
-          \`\`\`
-
-          **kgui CLI**: with the app, choose **Install command line tool** under Settings → Tools.
-          It links \`~/.local/bin/kgui\` to the app, so the command is updated with the app.
-          On a machine without the app, install the CLI on its own (a separate copy, which you update yourself):
-          \`tar -xzf kgui-nightly-macos-universal.tar.gz && mv kgui ~/.local/bin/\`
-
-          Verify a download: \`gh attestation verify <file> -R ${GITHUB_REPOSITORY}\` and \`shasum -a 256 -c SHA256SUMS\`.
-          NOTES
-          gh release delete nightly --yes --cleanup-tag || true
-          gh release create nightly \
-            dist/KamalGUI-nightly-macos-universal.zip \
-            dist/kgui-nightly-macos-universal.tar.gz \
-            dist/SHA256SUMS \
-            --target "$SHA" \
-            --prerelease \
-            --title "Nightly $(date -u +%Y-%m-%d) (${short})" \
-            --notes-file notes.md
+          build_date="$(date -u +%Y-%m-%d)"
+          assets=(
+            dist/KamalGUI-nightly-macos-universal.zip
+            dist/kgui-nightly-macos-universal.tar.gz
+            dist/RELEASE_NOTES.md
+            dist/SHA256SUMS.txt
+            dist/SHA256SUMS.sig
+          )
+          if gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then
+            if gh api "repos/${GH_REPO}/git/refs/tags/nightly" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/nightly" -f sha="$SHA" -F force=true >/dev/null
+            else
+              gh api -X POST "repos/${GH_REPO}/git/refs" -f ref="refs/tags/nightly" -f sha="$SHA" >/dev/null
+            fi
+            gh release upload nightly \
+              --repo "$GH_REPO" \
+              --clobber \
+              "${assets[@]}"
+            gh release delete-asset nightly SHA256SUMS --repo "$GH_REPO" --yes >/dev/null 2>&1 || true
+            gh release edit nightly \
+              --repo "$GH_REPO" \
+              --tag nightly \
+              --target "$SHA" \
+              --draft=false \
+              --prerelease \
+              --title "Nightly ${build_date} (${short})" \
+              --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create nightly \
+              --repo "$GH_REPO" \
+              "${assets[@]}" \
+              --target "$SHA" \
+              --prerelease \
+              --title "Nightly ${build_date} (${short})" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi

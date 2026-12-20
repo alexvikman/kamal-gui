@@ -96,10 +96,10 @@ pub struct KamalApp {
     /// The user chose to stop the runs and quit; close once they've ended.
     quitting: bool,
     menu: crate::menu::AppMenu,
-    /// Background check for a newer nightly (on start and every few hours).
-    update_check: Option<crate::task::Task<crate::update::Release>>,
+    /// Background check for updates on the active channel (on start and every few hours).
+    update_check: Option<crate::task::Task<crate::update::CheckResult>>,
     last_update_check: Option<std::time::Instant>,
-    update_available: Option<crate::update::Release>,
+    update_result: Option<crate::update::CheckResult>,
     /// Background project removal (deletes git mirror and worktrees off the UI thread).
     remove_task: Option<crate::task::Task<String>>,
     /// How the sidebar orders projects, and when each was last deployed.
@@ -157,7 +157,7 @@ impl KamalApp {
             menu: crate::menu::install(&cc.egui_ctx),
             update_check: None,
             last_update_check: None,
-            update_available: None,
+            update_result: None,
             remove_task: None,
             quitting: false,
             sort: state.sort,
@@ -299,12 +299,12 @@ impl KamalApp {
         }
         let footer = ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.add_space(8.0);
-            if let Some(r) = self.update_available.clone().filter(|r| r.is_newer()) {
+            if let Some(r) = self.update_result.as_ref().and_then(|c| c.available_update()).cloned() {
                 ui.horizontal(|ui| {
                     let label = RichText::new("Update available").color(theme::ACCENT);
                     if theme::quiet_rich(ui, label)
                         .on_hover_ui(|ui| {
-                            ui.label(format!("{} is out", r.title));
+                            ui.label(format!("{} is out", r.display_title()));
                         })
                         .clicked()
                     {
@@ -341,9 +341,9 @@ impl KamalApp {
         }
         if let Some(page) = &mut self.settings {
             let runs_active = !self.console.running_projects().is_empty();
-            let result = page.ui(ui, requests, self.update_available.clone(), runs_active);
-            if let Some(r) = page.latest_release() {
-                self.update_available = Some(r.clone());
+            let result = page.ui(ui, requests, self.update_result.clone(), runs_active);
+            if let Some(updated) = page.take_update_result() {
+                self.update_result = updated;
             }
             if let PageResult::Relaunch(bundle) = result {
                 match crate::update::relaunch(&bundle) {
@@ -501,16 +501,20 @@ impl KamalApp {
         quit
     }
 
-    /// Look for a newer nightly when the app starts and every six hours.
+    /// Look for updates on the active channel when the app starts and every six hours.
     fn poll_updates(&mut self, ctx: &egui::Context) {
         const EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
         // Offline or rate-limited: try again next round, quietly.
-        if let Some(Ok(release)) = crate::task::poll(&mut self.update_check) {
-            self.update_available = Some(release);
+        if let Some(Ok(result)) = crate::task::poll(&mut self.update_check) {
+            let active = kgui_core::settings::Settings::load().effective_update_channel();
+            if result.channel == active {
+                self.update_result = Some(result);
+            }
         }
         if self.update_check.is_none() && self.last_update_check.is_none_or(|t| t.elapsed() > EVERY) {
+            let channel = kgui_core::settings::Settings::load().effective_update_channel();
             self.last_update_check = Some(std::time::Instant::now());
-            self.update_check = Some(crate::task::Task::spawn(ctx, crate::update::check));
+            self.update_check = Some(crate::task::Task::spawn(ctx, move || crate::update::check(channel)));
         }
         ctx.request_repaint_after(EVERY);
     }

@@ -4,7 +4,7 @@ use crate::about::About;
 use crate::app::{Confirm, Intent, Request};
 use crate::task::{self, Task};
 use crate::theme;
-use crate::update::Release;
+use crate::update::CheckResult;
 use egui::{RichText, ScrollArea, Ui};
 use kgui_core::kamal;
 use kgui_core::link::{self, Link, tilde};
@@ -37,9 +37,9 @@ impl SettingsPage {
         Self { tab, general: GeneralForm::load(ctx), cli: CliTool::default(), about: None }
     }
 
-    /// Newest release the About tab has seen, for the sidebar notice.
-    pub fn latest_release(&self) -> Option<&Release> {
-        self.about.as_ref().and_then(|a| a.latest())
+    /// Propagate any update check or channel switch from the About tab.
+    pub fn take_update_result(&mut self) -> Option<Option<CheckResult>> {
+        self.about.as_mut().and_then(|a| a.take_result_update())
     }
 
     /// The link in `~/.local/bin` was installed, or an attempt was made.
@@ -51,7 +51,7 @@ impl SettingsPage {
         &mut self,
         ui: &mut Ui,
         requests: &mut Vec<Request>,
-        known_release: Option<Release>,
+        known_release: Option<CheckResult>,
         runs_active: bool,
     ) -> PageResult {
         ui.label(theme::title("Settings", 24.0));
@@ -196,9 +196,13 @@ impl GeneralForm {
         }
         ui.horizontal(|ui| {
             if ui.add_enabled(dirty, theme::primary("Save")).clicked() {
-                match current.save() {
+                // Preserve any channel change made in the About tab.
+                let mut to_save = current.clone();
+                to_save.update_channel = Settings::load().update_channel;
+                match to_save.save() {
                     Ok(()) => {
-                        self.saved = current;
+                        self.edit.update_channel = to_save.update_channel;
+                        self.saved = to_save;
                         self.just_saved = true;
                         self.error = None;
                     }

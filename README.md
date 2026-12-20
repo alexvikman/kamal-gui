@@ -30,31 +30,55 @@ support every setup. If yours differs, the CLI is still there.
 
 ## Install
 
-Every push to `main` that passes CI publishes a
-[nightly release](https://github.com/alexvikman/kamal-gui/releases/tag/nightly)
-(universal: Apple Silicon + Intel):
+Releases are published on [GitHub Releases](https://github.com/alexvikman/kamal-gui/releases)
+as universal macOS binaries (Apple Silicon + Intel) in two channels:
 
-- `KamalGUI-nightly-macos-universal.zip`: unzip, move `Kamal GUI.app` to
+- **Stable (`vX.Y.Z`)**: tagged releases published after CI verification and manual approval.
+- **Nightly (`nightly`)**: a rolling pre-release updated in-place on every push to `main` that passes CI.
+
+Each release contains:
+
+- `KamalGUI-<version>-macos-universal.zip`: unzip, move `Kamal GUI.app` to
   `/Applications`. It isn't notarized, so clear the quarantine flag once:
   `xattr -dr com.apple.quarantine "/Applications/Kamal GUI.app"`
-- `kgui-nightly-macos-universal.tar.gz`: the `kgui` CLI on its own, for a machine without the app.
+- `kgui-<version>-macos-universal.tar.gz`: the `kgui` CLI on its own, for a machine without the app.
   With the app you don't need it: the app is also the `kgui` command (see [Command line](#command-line)).
+- `RELEASE_NOTES.md`: release notes for the release (covered by `SHA256SUMS.txt` and `SHA256SUMS.sig`).
+- `SHA256SUMS.txt` and `SHA256SUMS.sig`: SHA-256 checksums signed with channel-specific Ed25519 keys.
 
-Each artifact has signed build provenance:
+Each artifact also has signed build provenance:
 `gh attestation verify <file> -R alexvikman/kamal-gui`.
 
 ### Updates
 
-The app checks for a newer nightly at start and every six hours ("Update
-available" in the sidebar). **Kamal GUI → About Kamal GUI** (or **Check for
-Updates…**) shows the version and commit you're on and installs the update:
-it downloads the release, checks the SHA-256 checksum, then verifies the signed
-build provenance with `gh attestation verify` (built by this repo's `ci.yml` on
-`main`, at the release's commit, on a GitHub-hosted runner). If that can't be
-verified, for instance because `gh` isn't signed in, nothing is installed. It then
-checks the bundle id and signature, swaps the app in place and relaunches.
-It never installs a build older than the one that's running.
-Updating is disabled while a deploy is running.
+The app checks for updates on your selected channel (**Stable** or **Nightly**)
+at start and every six hours ("Update available" in the sidebar). Open
+**Kamal GUI → About Kamal GUI** (or **Settings → About**) to switch channels at
+any time or install an available update:
+
+- **Stable** tracks only the highest semver published `vX.Y.Z` release.
+- **Nightly** tracks the rolling `nightly` pre-release by commit SHA (falling
+  back to the latest stable release only if no nightly exists).
+- Switching between Stable and Nightly works in both directions.
+- Release notes shown in-app come only from `RELEASE_NOTES.md` after verifying
+  `SHA256SUMS.sig` and its SHA-256 digest in `SHA256SUMS.txt`; everything below
+  the `---` separator (install and verification instructions) is omitted in-app.
+- Before installing, the updater downloads `SHA256SUMS.txt` and `SHA256SUMS.sig`,
+  verifies the OpenSSH `SSHSIG` Ed25519 signature fail-closed against the
+  channel's compiled-in key and namespace (`kamal-gui-release` /
+  `kamal-gui-nightly`), checks the SHA-256 digest of the archive, verifies the
+  bundle id, version and code signature, swaps the app in place and relaunches.
+  Updating is disabled while a deploy is running.
+
+### Release notes convention
+
+Curated notes for stable releases live in `docs/releases/vX.Y.Z.md` (added in
+the release commit). When present, the release workflow publishes that file as
+`RELEASE_NOTES.md` and as the GitHub Release body; otherwise it falls back to
+the commit log since the previous `v*` tag. Structure curated notes with a
+short summary and thematic `##` sections above `---` (shown both on GitHub and
+in-app) and `## Install` / `## Verify the release` below `---` (shown on GitHub
+only).
 
 The `kgui` command in your terminal is updated along with the app when it is the app's link
 (see [Command line](#command-line)).

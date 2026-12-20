@@ -1,0 +1,210 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Run the complete CI verification suite cache-free before building any release artifacts.
+  # GitHub Actions validates caller permissions against the union of all callee job permissions
+  # at startup; the nightly job in ci.yml is skipped when github.workflow != 'CI'.
+  verify:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+  build:
+    name: Build macOS release (universal)
+    needs: verify
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Check version and resolve release version
+        env:
+          TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Tag $TAG does not match vX.Y.Z"; exit 1; }
+            version="${TAG#v}"
+            for manifest in app/Cargo.toml crates/kgui-core/Cargo.toml crates/kgui-cli/Cargo.toml; do
+              crate_ver="$(awk -F'"' '/^version *= *"/ { print $2; exit }' "$manifest")"
+              if [ "$crate_ver" != "$version" ]; then
+                echo "::error::$manifest version ($crate_ver) does not match tag $TAG"
+                exit 1
+              fi
+            done
+            git merge-base --is-ancestor HEAD origin/main || { echo "::error::$TAG is not on origin/main"; exit 1; }
+          else
+            version="$(awk -F'"' '/^version *= *"/ { print $2; exit }' app/Cargo.toml)"
+          fi
+          echo "KGUI_VERSION=${version}" >> "$GITHUB_ENV"
+      - name: Build universal binaries (Apple Silicon + Intel)
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target" -p kamal-gui -p kgui-cli
+          done
+          mkdir -p dist release-artifacts
+          for bin in kamal-gui kgui; do
+            lipo -create -output "dist/$bin" \
+              "target/aarch64-apple-darwin/release/$bin" \
+              "target/x86_64-apple-darwin/release/$bin"
+          done
+          lipo -info dist/kamal-gui dist/kgui
+      - name: Bundle and package
+        env:
+          KGUI_BIN: dist/kamal-gui
+        run: |
+          ./scripts/bundle-macos.sh
+          ditto -c -k --keepParent "target/release/bundle/Kamal GUI.app" \
+            "release-artifacts/KamalGUI-${KGUI_VERSION}-macos-universal.zip"
+          tar -C dist -czf "release-artifacts/kgui-${KGUI_VERSION}-macos-universal.tar.gz" kgui
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kamal-gui-macos-universal
+          path: release-artifacts/*
+
+  publish:
+    name: Publish stable release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      # Full history is needed when falling back to commit log for RELEASE_NOTES.md.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          merge-multiple: true
+      # Packaged as its own asset so SHA256SUMS.txt + SHA256SUMS.sig cover it.
+      # The in-app updater displays everything above `---` after signature verification.
+      - name: Prepare RELEASE_NOTES.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          if [ -f "docs/releases/${TAG}.md" ]; then
+            cp "docs/releases/${TAG}.md" artifacts/RELEASE_NOTES.md
+          else
+            before="$(git describe --tags --abbrev=0 --match 'v*' "${TAG}^" 2>/dev/null || true)"
+            {
+              if [ -n "$before" ]; then
+                echo "## Changes since ${before}"
+                echo
+              fi
+              git log --no-merges --format='- %s' "${before:+${before}..}${TAG}" | grep -vE '^- Release [0-9]' || true
+              echo
+              echo "---"
+              echo
+              echo "## Install"
+              echo
+              echo "1. Download \`KamalGUI-${version}-macos-universal.zip\`, unzip it, and move \`Kamal GUI.app\` to \`/Applications\`."
+              echo "2. The app is not notarized: clear the quarantine flag once with \`xattr -dr com.apple.quarantine \"/Applications/Kamal GUI.app\"\`."
+              echo "3. Already have Kamal GUI? Open **Kamal GUI → About Kamal GUI** (or **Settings → About**) to update in-app."
+              echo "4. Standalone CLI (without the app): \`tar -xzf kgui-${version}-macos-universal.tar.gz && mv kgui ~/.local/bin/\`."
+              echo
+              echo "## Verify the release"
+              echo
+              echo "Every release artifact is listed in \`SHA256SUMS.txt\`, signed with Kamal GUI's Ed25519 release key (\`SHA256SUMS.sig\`), and attested via GitHub build provenance:"
+              echo
+              echo "\`\`\`bash"
+              echo "shasum -a 256 -c --ignore-missing SHA256SUMS.txt"
+              echo "gh attestation verify KamalGUI-${version}-macos-universal.zip -R ${GITHUB_REPOSITORY}"
+              echo "\`\`\`"
+            } > artifacts/RELEASE_NOTES.md
+          fi
+          cat artifacts/RELEASE_NOTES.md
+      - name: Generate SHA-256 checksums
+        working-directory: artifacts
+        run: |
+          sha256sum KamalGUI-* kgui-* RELEASE_NOTES.md > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Sign SHA256SUMS.txt with Ed25519 release key
+        env:
+          SIGNING_KEY: ${{ secrets.KGUI_RELEASE_SIGNING_KEY }}
+          SIGNING_PASSPHRASE: ${{ secrets.KGUI_RELEASE_SIGNING_PASSPHRASE }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::KGUI_RELEASE_SIGNING_KEY secret is required to publish a signed release"
+            exit 1
+          fi
+          umask 077
+          key="$RUNNER_TEMP/release-key"
+          trap 'rm -f "$key" "$key.pub" "$RUNNER_TEMP/askpass" "$RUNNER_TEMP/allowed_signers"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          rm -f artifacts/SHA256SUMS.sig artifacts/SHA256SUMS.txt.sig
+          if [ -n "$SIGNING_PASSPHRASE" ]; then
+            printf '#!/bin/sh\nprintf "%%s\\n" "$SIGNING_PASSPHRASE"\n' > "$RUNNER_TEMP/askpass"
+            chmod 700 "$RUNNER_TEMP/askpass"
+            eval "$(ssh-agent -s)" >/dev/null
+            SSH_ASKPASS="$RUNNER_TEMP/askpass" SSH_ASKPASS_REQUIRE=force ssh-add "$key" </dev/null
+            ssh-add -L > "$key.pub"
+            ssh-keygen -Y sign -f "$key.pub" -n kamal-gui-release artifacts/SHA256SUMS.txt
+            ssh-agent -k >/dev/null
+          else
+            ssh-keygen -Y sign -f "$key" -n kamal-gui-release artifacts/SHA256SUMS.txt
+          fi
+          mv artifacts/SHA256SUMS.txt.sig artifacts/SHA256SUMS.sig
+          awk '/^pub const RELEASE_KEYS/,/\];/' app/src/update.rs \
+            | grep -o '"ssh-ed25519 [^"]*"' | tr -d '"' \
+            | awk '{ print "kamal-gui-release namespaces=\"kamal-gui-release\" " $1 " " $2 }' \
+            > "$RUNNER_TEMP/allowed_signers"
+          test -s "$RUNNER_TEMP/allowed_signers"
+          ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I kamal-gui-release \
+            -n kamal-gui-release -s artifacts/SHA256SUMS.sig < artifacts/SHA256SUMS.txt
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/KamalGUI-*
+            artifacts/kgui-*
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          assets=(
+            "artifacts/KamalGUI-${VERSION}-macos-universal.zip"
+            "artifacts/kgui-${VERSION}-macos-universal.tar.gz"
+            "artifacts/RELEASE_NOTES.md"
+            "artifacts/SHA256SUMS.txt"
+            "artifacts/SHA256SUMS.sig"
+          )
+          gh release create "$TAG" \
+            --repo "$GH_REPO" \
+            --verify-tag \
+            --latest \
+            "${assets[@]}" \
+            --title "Kamal GUI ${VERSION}" \
+            --notes-file artifacts/RELEASE_NOTES.md
