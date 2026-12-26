@@ -1,5 +1,125 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <rect x="64" y="64" width="896" height="896" rx="200" fill="#16181d"/>
-  <path d="M300 690 L512 330 L724 690 Z" fill="none" stroke="#f2a33a" stroke-width="64" stroke-linejoin="round"/>
-  <circle cx="512" cy="580" r="54" fill="#f2a33a"/>
+  <defs>
+    <path id="squircle" d="M924.00 512.00 L924.00 640.59 C924.00 722.19 924.00 763.00 910.11 806.92 C892.66 854.88 854.88 892.66 806.92 910.11 C763.00 924.00 722.19 924.00 640.59 924.00 L383.41 924.00 C301.81 924.00 261.00 924.00 217.08 910.11 C169.12 892.66 131.34 854.88 113.89 806.92 C100.00 763.00 100.00 722.19 100.00 640.59 L100.00 383.41 C100.00 301.81 100.00 261.00 113.89 217.08 C131.34 169.12 169.12 131.34 217.08 113.89 C261.00 100.00 301.81 100.00 383.41 100.00 L640.59 100.00 C722.19 100.00 763.00 100.00 806.92 113.89 C854.88 131.34 892.66 169.12 910.11 217.08 C924.00 261.00 924.00 301.81 924.00 383.41 Z"/>
+    <path id="inner-bevel" d="M911.00 512.00 L911.00 645.78 C911.00 722.15 911.00 760.33 898.00 801.44 C881.67 846.32 846.32 881.67 801.44 898.00 C760.33 911.00 722.15 911.00 645.78 911.00 L378.22 911.00 C301.85 911.00 263.67 911.00 222.56 898.00 C177.68 881.67 142.33 846.32 126.00 801.44 C113.00 760.33 113.00 722.15 113.00 645.78 L113.00 378.22 C113.00 301.85 113.00 263.67 126.00 222.56 C142.33 177.68 177.68 142.33 222.56 126.00 C263.67 113.00 301.85 113.00 378.22 113.00 L645.78 113.00 C722.15 113.00 760.33 113.00 801.44 126.00 C846.32 142.33 881.67 177.68 898.00 222.56 C911.00 263.67 911.00 301.85 911.00 378.22 Z"/>
+    <path id="polaris" d="M512 216 L535 345 L648 368 L535 391 L512 520 L489 391 L376 368 L489 345 Z"/>
+    <path id="plate" d="M300 758 L300 624 A24 24 0 0 1 324 600 L700 600 A24 24 0 0 1 724 624 L724 758 Z"/>
+    <path id="plate-rim" d="M300 758 L300 624 A24 24 0 0 1 324 600 L700 600 A24 24 0 0 1 724 624 L724 758"/>
+
+    <clipPath id="icon-clip">
+      <use href="#squircle"/>
+    </clipPath>
+    <clipPath id="plate-clip">
+      <use href="#plate"/>
+    </clipPath>
+
+    <linearGradient id="bg-grad" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2d3d52"/>
+      <stop offset="35%" stop-color="#233144"/>
+      <stop offset="72%" stop-color="#192537"/>
+      <stop offset="82%" stop-color="#151f2f"/>
+      <stop offset="100%" stop-color="#121c2b"/>
+    </linearGradient>
+
+    <radialGradient id="sky-glow" cx="512" cy="365" r="430" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#425c80" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#2d3d52" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="sea-grad" x1="512" y1="760" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0a111d" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#0e1624" stop-opacity="0.16"/>
+    </linearGradient>
+
+    <radialGradient id="star-bloom" cx="512" cy="368" r="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563eb" stop-opacity="0.52"/>
+      <stop offset="36%" stop-color="#2563eb" stop-opacity="0.24"/>
+      <stop offset="72%" stop-color="#1d4ed8" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#1d4ed8" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="star-grad" x1="442" y1="238" x2="582" y2="498" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f2f7ff"/>
+    </linearGradient>
+
+    <linearGradient id="plate-grad" x1="300" y1="600" x2="724" y2="758" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f7f8fa"/>
+      <stop offset="42%" stop-color="#e9ecf0"/>
+      <stop offset="78%" stop-color="#d1d6dd"/>
+      <stop offset="100%" stop-color="#bcc2cc"/>
+    </linearGradient>
+
+    <linearGradient id="plate-foot" x1="512" y1="744" x2="512" y2="758" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1c2636" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#1c2636" stop-opacity="0.22"/>
+    </linearGradient>
+
+    <linearGradient id="horizon-grad" x1="100" y1="758" x2="924" y2="776" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#dce1e8"/>
+      <stop offset="36%" stop-color="#f7f9fc"/>
+      <stop offset="72%" stop-color="#e0e5ec"/>
+      <stop offset="100%" stop-color="#bcc4d0"/>
+    </linearGradient>
+
+    <linearGradient id="horizon-shadow" x1="512" y1="776" x2="512" y2="802" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#040912" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#040912" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="rim-grad" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#768ba8" stop-opacity="0.78"/>
+      <stop offset="50%" stop-color="#4c5e76" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#243042" stop-opacity="0.72"/>
+    </linearGradient>
+
+    <filter id="icon-shadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="12" stdDeviation="11" flood-color="#060c16" flood-opacity="0.28"/>
+    </filter>
+    <filter id="star-glow-wide" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="24"/>
+    </filter>
+    <filter id="star-glow-tight" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="9"/>
+    </filter>
+    <filter id="plate-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="4" stdDeviation="10" flood-color="#040a14" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <!-- Outer drop shadow -->
+  <use href="#squircle" fill="#121c2c" filter="url(#icon-shadow)"/>
+
+  <!-- Clipped icon artwork -->
+  <g clip-path="url(#icon-clip)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#bg-grad)"/>
+    <rect x="100" y="100" width="824" height="824" fill="url(#sky-glow)"/>
+    <rect x="100" y="760" width="824" height="164" fill="url(#sea-grad)"/>
+
+    <!-- Inner subtle bevel -->
+    <use href="#inner-bevel" fill="none" stroke="#ffffff" stroke-opacity="0.10" stroke-width="2"/>
+
+    <!-- Polaris glow + star -->
+    <circle cx="512" cy="368" r="200" fill="url(#star-bloom)"/>
+    <use href="#polaris" fill="#2563eb" fill-opacity="0.95" filter="url(#star-glow-wide)"/>
+    <use href="#polaris" fill="#60a5fa" fill-opacity="0.85" filter="url(#star-glow-tight)"/>
+    <use href="#polaris" fill="url(#star-grad)"/>
+
+    <!-- Solid brushed-silver kamal sight plate -->
+    <use href="#plate" fill="#d2d6dc" filter="url(#plate-shadow)"/>
+    <g clip-path="url(#plate-clip)">
+      <use href="#plate" fill="url(#plate-grad)"/>
+      <rect x="300" y="744" width="424" height="14" fill="url(#plate-foot)"/>
+    </g>
+    <use href="#plate-rim" fill="none" stroke="#ffffff" stroke-opacity="0.80" stroke-width="2.2"/>
+
+    <!-- Horizon bar + shadow -->
+    <rect x="100" y="776" width="824" height="26" fill="url(#horizon-shadow)"/>
+    <rect x="100" y="758" width="824" height="18" fill="url(#horizon-grad)"/>
+    <rect x="100" y="758" width="824" height="2.5" fill="#ffffff" fill-opacity="0.92"/>
+    <rect x="100" y="773.5" width="824" height="2.5" fill="#828d9e" fill-opacity="0.75"/>
+  </g>
+
+  <!-- Outer machined rim -->
+  <use href="#squircle" fill="none" stroke="url(#rim-grad)" stroke-width="3.5"/>
 </svg>
