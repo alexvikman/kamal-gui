@@ -2102,7 +2102,7 @@ dependencies = [
 
 [[package]]
 name = "kamal-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2142,14 +2142,14 @@ dependencies = [
 
 [[package]]
 name = "kgui-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "kgui-core",
 ]
 
 [[package]]
 name = "kgui-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
